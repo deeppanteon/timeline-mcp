@@ -6,6 +6,7 @@
   --bg: #3a3b3e;
   --surface: #46474b;
   --surface-2: #525358;
+  --post-bg: var(--surface);  /* the body of a comment card */
   --ink: #ffffff;
   --muted: #cfd0d3;
   --line: #66676c;
@@ -39,6 +40,7 @@
   --bg: #ffffff;
   --surface: #f5f5f5;
   --surface-2: #ebebeb;
+  --post-bg: #ffffff;
   --ink: #0a0a0a;
   --muted: #555555;
   --line: #d2d2d2;
@@ -103,9 +105,8 @@ a { color: var(--accent-ink); }
 .brand-icon:hover, .brand-icon:focus-visible { background: var(--surface-2); outline: 1px solid var(--accent); }
 .brand h1 span { font-weight: 400; color: var(--accent-ink); margin-left: -4px; }
 .brand { flex: none; align-self: center; }
-/* The status line and Refresh sit together at the right edge. */
+/* Refresh sits at the right edge. */
 .top-actions { display: flex; align-items: center; gap: 16px; margin-left: auto; min-width: 0; }
-.top-actions .meta { margin: 0; color: var(--muted); font-size: 14px; text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .top-actions .btn { flex: none; }
 
 .tabs { display: flex; gap: 0; align-self: stretch; }
@@ -132,6 +133,22 @@ a { color: var(--accent-ink); }
 .tabs a[aria-current="page"] { color: var(--ink); border-bottom-color: var(--accent); font-weight: 700; }
 
 main { width: 100%; padding: 24px 28px 48px; outline: none; }
+/* Each visit to a page draws into its own container (route in app.js); it adds no box of its own. */
+.page { display: contents; }
+
+/* A menu click is answered at once: the tab is pressed, the page shows its loading line with a spinner
+   and a bar runs under the header until the page has drawn. */
+.tabs a:active { background: var(--surface-2); color: var(--ink); }
+.page-loading { display: flex; align-items: center; gap: 10px; margin: 4px 0; }
+.page-loading::before { content: ""; flex: none; width: 14px; height: 14px; border-radius: 50%; border: 2px solid var(--accent); border-right-color: transparent; animation: cov-spin .7s linear infinite; }
+.top::after { content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; pointer-events: none; opacity: 0; transition: opacity .2s;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent) no-repeat; background-size: 35% 100%; }
+body:has(main .page-loading) .top::after { opacity: 1; animation: page-bar 1.1s ease-in-out infinite; }
+@keyframes page-bar { from { background-position: -50% 0; } to { background-position: 150% 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .page-loading::before { animation: none; border-right-color: var(--accent); border-style: dotted; }
+  body:has(main .page-loading) .top::after { animation: none; background-size: 100% 100%; }
+}
 
 /* ---- shared pieces ---------------------------------------------------- */
 .btn {
@@ -238,7 +255,7 @@ textarea { width: 100%; min-height: 70px; resize: vertical; }
 /* ---- board ------------------------------------------------------------ */
 .board { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; align-items: start; }
 
-.column h2, .lane h2 { font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; margin: 0 0 10px; padding: 0 0 8px; border-bottom: 2px solid var(--accent); display: flex; gap: 8px; align-items: baseline; }
+.column h2 { font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; margin: 0 0 10px; padding: 0 0 8px; border-bottom: 2px solid var(--accent); display: flex; gap: 8px; align-items: baseline; }
 .column h2 .count { font-family: var(--mono); color: var(--muted); font-weight: 600; }
 .column h2 .warn { color: var(--blocked); font-size: 12px; font-weight: 600; }
 
@@ -351,7 +368,7 @@ textarea { width: 100%; min-height: 70px; resize: vertical; }
 }
 .avatar img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
 .avatar.has-photo { background: var(--surface-2); color: transparent; }
-.post-card { box-shadow: var(--shadow); flex: 1; min-width: 0; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
+.post-card { box-shadow: var(--shadow); flex: 1; min-width: 0; background: var(--post-bg); border: 1px solid var(--line); border-radius: var(--radius); }
 .post-head { background: var(--surface-2); border-radius: var(--radius) var(--radius) 0 0; display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
 .post-head strong { font-size: 16px; font-weight: 500; }
 .post-head small { margin-left: auto; color: var(--muted); font-size: 12px; }
@@ -363,6 +380,12 @@ textarea { width: 100%; min-height: 70px; resize: vertical; }
 .task-section { font-size: 13px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); margin: 24px 0 6px; }
 
 /* ---- small screens ---------------------------------------------------- */
+/* A 1920px screen at 125% zoom is 1536px wide: tighter spacing keeps brand, tabs and Refresh on one row there. */
+@media (max-width: 1600px) {
+  .top { gap: 20px; padding: 0 20px; }
+  .tab-group { padding: 0 6px; }
+  .tab-group-label, .tabs a { padding-left: 9px; padding-right: 9px; }
+}
 /* Too narrow for one row: brand and actions on top, the tabs on their own row below. */
 @media (max-width: 1080px) {
   .top { gap: 8px 16px; padding-top: 8px; }
@@ -375,31 +398,13 @@ textarea { width: 100%; min-height: 70px; resize: vertical; }
   .top { padding: 8px 16px 0; gap: 12px; }
   main { padding: 18px 16px 40px; }
 }
-@media (max-width: 560px) { .tabs a { padding: 10px 9px; } .top-actions .meta { display: none; } }
+@media (max-width: 560px) { .tabs a { padding: 10px 9px; } }
 
 
-/* ---- release ------------------------------------------------------------ */
+/* ---- PR guard (badges, the Pull requests box, create PR) ------------------- */
 .badge.ok { color: var(--accent-ink); }
-.pr-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; align-items: start; }
-.lane h2 .count { font-family: var(--mono); color: var(--muted); margin-left: 6px; }
-.card.pr a.issue { text-decoration: none; }
-.card.pr a.issue:hover { color: var(--ink); }
-.card.pr .stage { margin: 4px 0 0; }
-.problems { margin: 8px 0 0; padding-left: 18px; font-size: 13px; color: var(--progress); }
-pre.pr-body { font-family: var(--mono); font-size: 12.5px; white-space: pre-wrap; margin: 10px 0 0; padding: 10px 12px; background: var(--bg); max-height: 360px; overflow: auto; }
-@media (max-width: 860px) { .pr-columns { grid-template-columns: 1fr; } }
-
-/* ---- PR guard (release readiness, badges, create PR) ---------------------- */
 .pr-slot { display: inline-flex; }
 .pr-slot .badge { text-decoration: none; }
-.pr-guard { margin: 0 0 22px; padding: 16px 18px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); }
-.pr-guard.missing { border-color: var(--blocked); }
-.pr-guard.warn { border-color: var(--progress); }
-.pr-guard h2 { margin: 0 0 4px; font-size: 20px; }
-.pr-guard .summary { margin: 0 0 6px; font-size: 15px; }
-.pr-group { margin: 16px 0 4px; font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
-.pr-legend { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 0 0 4px; font-size: 13px; color: var(--muted); }
-.pr-legend span { display: inline-flex; align-items: center; gap: 4px; }
 .pr-ico { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 18px; height: 18px; border-radius: 50%; font: 700 11px/1 var(--font); border: 1.5px solid var(--muted); color: var(--muted); }
 .pr-ico.ok { color: var(--on-accent); background: var(--done); border-color: var(--done); }
 .pr-ico.warn { color: var(--progress); border-color: var(--progress); }
@@ -428,8 +433,6 @@ pre.pr-body { font-family: var(--mono); font-size: 12.5px; white-space: pre-wrap
 .pr-line.missing .pr-line-text { color: var(--blocked); font-weight: 600; }
 .pr-line .btn.small { flex: none; }
 .pr-hint { margin: 8px 0 0; font-size: 13px; color: var(--muted); }
-.pr-fine { margin-top: 14px; font-size: 14px; }
-.pr-fine > summary { cursor: pointer; color: var(--accent-ink); font-weight: 600; }
 .pr-box h3 { margin: 0 0 8px; font-size: 16px; font-weight: 600; }
 .pr-box .pr-row { border-top: 0; padding: 0; }
 .pr-box .pr-ticket { display: none; }
@@ -487,6 +490,21 @@ dialog.pr-dialog form { display: flex; flex-direction: column; height: 100%; box
 .wf h4 { margin: 0 0 8px; font-size: 15px; font-weight: 600; }
 .wf h4 small { font-weight: 400; color: var(--muted); }
 .wf-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+/* the Task page's workflow and commits fold away: hidden by default, Show/Hide in their header */
+.wf-fold { margin: 18px 0 8px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); }
+.wf-fold > summary { display: flex; align-items: center; gap: 10px; padding: 10px 16px; cursor: pointer; font-size: 16px; font-weight: 600; list-style: none; }
+.wf-fold > summary::-webkit-details-marker { display: none; }
+.wf-fold > summary::before { content: "▸"; color: var(--muted); font-size: 13px; }
+.wf-fold[open] > summary::before { content: "▾"; }
+.wf-fold > summary::after { content: "Show"; margin-left: auto; color: var(--accent-ink); font-size: 13px; font-weight: 500; }
+.wf-fold[open] > summary::after { content: "Hide"; }
+.wf-fold + .wf-fold { margin-top: 10px; }
+.wf-fold[open] > summary .fold-badge { display: none; }  /* the workflow's own header shows it */
+.wf-fold > .fold-body { padding: 0 16px 14px; }
+.wf-fold > .fold-body .commit-list, .wf-fold > .fold-body > .note { margin: 0; }
+.wf-fold .commit-row { background: var(--post-bg); }
+.wf-fold > .wf { margin: 0; padding-top: 0; border: 0; box-shadow: none; background: none; }
+.wf-fold > .wf .wf-head > h3 { display: none; }
 .pill { font: 600 12px var(--font); padding: 2px 9px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
 .pill.needs_you, .pill.review, .pill.needs_input, .pill.no_result, .pill.bad_result { color: var(--accent-ink); border-color: var(--accent); }
 .pill.running { color: var(--progress); border-color: var(--progress); }
@@ -601,6 +619,15 @@ select {
 select:focus-visible { border-color: var(--accent); }
 .filters .check { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); cursor: pointer; }
 .filters input[type="checkbox"] { accent-color: var(--accent); width: 16px; height: 16px; }
+.clearable { position: relative; display: inline-flex; }
+.clearable input { padding-right: 32px; }
+.clearable .clear-x {
+  position: absolute; right: 6px; top: 50%; transform: translateY(-50%); display: grid; place-items: center;
+  width: 22px; height: 22px; padding: 0; border: 0; border-radius: 50%; background: none;
+  color: var(--muted); font-size: 18px; line-height: 1; cursor: pointer;
+}
+.clearable .clear-x:hover, .clearable .clear-x:focus-visible { color: var(--ink); background: var(--surface-2); }
+.clearable .clear-x[hidden] { display: none; }
 
 .tlist { display: grid; gap: 14px; }
 .tgroup { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); overflow: hidden; }
@@ -621,9 +648,11 @@ a.trow:hover { background: var(--surface-2); }
 .trow .rail { margin: 0; }
 .trow.thead { padding: 8px 14px 0; font-size: 11px; letter-spacing: 0.05em; text-transform: uppercase; color: var(--muted); }
 .trow.thead .rail-key { font-size: 10px; }
-.ttitle { min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+/* The title, ↗, the support badge and the tags flow as one line of text: they wrap only when out of room. */
+.ttitle { min-width: 0; line-height: 1.75; }
 .tname { font-weight: 500; overflow-wrap: anywhere; }
-.tags { display: flex; gap: 5px; flex-wrap: wrap; }
+.tags { display: inline; }
+.tags .tag { display: inline-block; white-space: nowrap; margin-left: 6px; }
 .tag {
   --tag: var(--muted);
   font-size: 11px; font-weight: 600; padding: 0 7px; border-radius: 999px; line-height: 18px;
@@ -857,7 +886,6 @@ a:hover > .tl-sha { border-color: var(--violet); }
 .finding.fixed, .finding.not_bug, .finding.wont_fix { opacity: 0.8; }
 .wf-findings input[type="text"] { flex: 1; min-width: 200px; padding: 6px 10px; background: var(--bg); color: var(--ink);
   border: 1px solid var(--line); border-radius: var(--radius); font: inherit; }
-.card.pr .head .pill { text-decoration: none; }
 
 /* ---- what a run's terminal is doing ------------------------------------------ */
 .wf-activity { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin: 8px 0; padding: 8px 12px;
@@ -921,7 +949,22 @@ a:hover > .tl-sha { border-color: var(--violet); }
 .jira-card .head { flex-wrap: wrap; gap: 4px; }
 .jira-card .title { font-size: 13px; overflow-wrap: anywhere; }
 .jira-card { cursor: grab; }
-.jira-card.dragging { opacity: 0.45; cursor: grabbing; }
+.jira-card.dragging { cursor: grabbing; }
+/* Dragging: the card's own place keeps a skeleton of it (same size) until the drop, and a box of the same size
+   opens where it would land (app.js animates its height). */
+.jira-card { position: relative; transition: opacity 0.15s; }
+.jira-card.skeleton { border-style: dashed; border-color: var(--sc-color, var(--line)); background: hsl(var(--sc) 30% 50% / 0.06); box-shadow: none; }
+.jira-card.skeleton > * { visibility: hidden; }
+.jira-card.skeleton::before { content: ""; position: absolute; inset: 12px 10px; pointer-events: none; --bar: color-mix(in srgb, var(--muted) 30%, transparent);
+  background: linear-gradient(var(--bar) 0 0) 0 0 / 40% 12px no-repeat, linear-gradient(var(--bar) 0 0) 0 20px / 100% 7px no-repeat,
+    linear-gradient(var(--bar) 0 0) 0 32px / 70% 7px no-repeat;
+  animation: jira-skeleton 0.9s ease-in-out infinite alternate; }
+@keyframes jira-skeleton { from { opacity: 0.4; } to { opacity: 1; } }
+.jira-slot { flex: none; overflow: hidden; margin-bottom: 10px; border: 2px dashed var(--sc-color, var(--accent)); border-radius: var(--radius);
+  background: hsl(var(--sc) 60% 50% / 0.14); pointer-events: none; display: flex; align-items: center; justify-content: center;
+  color: var(--sc-color, var(--accent)); font-size: 13px; font-weight: 700; }
+.jira-sub:has(> .jira-slot) > .jira-empty { display: none; }
+@media (prefers-reduced-motion: reduce) { .jira-card { transition: none; } .jira-card.skeleton::before { animation: none; } }
 .jira-col { min-height: 120px; transition: border-color 0.1s, background 0.1s; }
 .jira-col.drop { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, var(--surface)); }
 /* Each column fills the board's height and scrolls on its own. */
@@ -990,6 +1033,8 @@ a:hover > .tl-sha { border-color: var(--violet); }
 .commit-entry .tl-sha { font-family: var(--mono); font-weight: 500; }
 .commit-entry p { margin: 4px 0 2px; overflow-wrap: anywhere; }
 .commit-entry small { color: var(--muted); font-size: 12px; }
+/* a field change (group, status, tab, …) between the comments */
+.change-entry .tl-change { margin: 6px 0 4px; }
 
 .tl-taskline { display: inline-flex; align-items: baseline; flex-wrap: wrap; gap: 4px 6px; min-width: 0; max-width: 100%; }
 .tl-taskline .open-tl, .tl-taskline .badge { margin-left: 0; }
@@ -1123,6 +1168,13 @@ a.trow:hover .jira-edit, .jira-task:hover .jira-edit, .jira-edit:focus-visible, 
 a.trow:hover .jira-addchip .dash, .jira-addchip:focus-visible .dash { display: none; }
 a.trow:hover .jira-addchip .add, .jira-addchip:focus-visible .add { display: inline; }
 a.trow:hover .jira-addchip, .jira-addchip:focus-visible { border: 1px dashed var(--accent); color: var(--accent-ink); }
+/* the ⋯ button and its small menu (moreButton in app.js) */
+.more-btn { flex: none; padding: 0 7px; font: 700 18px/24px var(--font); color: var(--muted); background: transparent; border: 1px solid transparent; border-radius: 6px; cursor: pointer; }
+.more-btn:hover, .more-btn[aria-expanded] { color: var(--ink); background: var(--surface-2); border-color: var(--line); }
+.more-menu { position: fixed; z-index: 50; min-width: 220px; max-width: 300px; padding: 4px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); }
+.more-menu button { display: flex; flex-direction: column; gap: 2px; width: 100%; padding: 7px 10px; text-align: left; font: 600 13px var(--font); color: var(--ink); background: transparent; border: 0; border-radius: 6px; cursor: pointer; }
+.more-menu button small { font-weight: 400; font-size: 12px; color: var(--muted); }
+.more-menu button:hover, .more-menu button:focus-visible { background: var(--surface-2); outline: none; }
 .jira-menu { position: fixed; z-index: 50; width: 300px; padding: 8px; display: grid; grid-template-columns: 1fr 1fr; gap: 4px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); }
 .jira-menu .note { grid-column: 1 / -1; margin: 2px 6px 4px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; }
 .jira-menu button { display: flex; align-items: center; gap: 8px; text-align: left; padding: 6px 8px; font: inherit; font-size: 13px; color: var(--ink); background: transparent; border: 1px solid transparent; border-radius: 6px; cursor: pointer; }
@@ -1148,7 +1200,8 @@ a.trow:hover .jira-addchip, .jira-addchip:focus-visible { border: 1px dashed var
   .list-tools, .list-tools .filters, .list-tools .toolbar { flex-wrap: nowrap; min-width: 0; }
   .list-tools { flex: 1 1 0; }
   .list-tools .filters, .list-tools .toolbar { flex: 1 1 0; }
-  .list-tools input[type="text"] { flex: 1 1 120px; min-width: 90px; width: auto; }
+  .list-tools input[type="text"], .list-tools .clearable { flex: 1 1 120px; min-width: 90px; width: auto; }
+  .list-tools .clearable input { flex: 1 1 auto; min-width: 0; }
   .list-tools select, .list-tools .btn { flex: none; }
 }
 .list-section { margin: 22px 0 10px; padding: 8px 12px; font-size: 14px; font-weight: 600; letter-spacing: .02em;
@@ -1424,12 +1477,31 @@ a.cov-act { text-decoration: none; }
 @media (prefers-reduced-motion: reduce) { .cov-spin { animation: none; border-right-color: currentColor; border-style: dotted; } }
 .cov-act.checking { --tone: var(--muted); cursor: progress; }
 .cov-act.checking .cov-act-go { background: var(--surface-2); color: var(--tone); font-weight: 500; }
+/* One Create PR at a time (createPr): while one is being prepared, the other Create PR buttons wait */
+body.pr-busy button.cov-act:not(:disabled), body.pr-busy .pr-line .btn:not(:disabled) { opacity: .45; pointer-events: none; }
 .pr-checking { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
 .pr-dialog .pr-side > input, .pr-dialog .pr-main > textarea { margin-top: 0; }
 /* The changes box is as tall as its content and scrolls only when the dialog is too short. */
 .pr-side { display: flex; flex-direction: column; min-height: 0; }
 .pr-side .pr-findings { flex: 0 1 auto; min-height: 0; overflow-y: auto; margin-bottom: 4px; }
 .pr-side .pr-findings[hidden] { display: none; }
+/* Write with AI: Full task / Unreleased only, and the ticket's commits marked by where they are */
+.pr-ai { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+.pr-ai[hidden] { display: none; }
+.pr-portion-list { list-style: none; margin: 4px 0 6px; padding: 0; display: grid; gap: 4px; }
+.pr-state { display: inline-block; padding: 0 7px; border: 1px solid currentColor; border-radius: 999px; font-size: 11.5px; font-weight: 600; white-space: nowrap; background: var(--surface); }
+.pr-state.this_pr { color: var(--accent-ink); }
+.pr-state.pending { color: var(--progress); }
+.pr-state.released { color: var(--done); }
+.pr-state.unknown { color: var(--muted); }
+.pr-commits { margin-top: 6px; }
+.pr-commits summary { cursor: pointer; color: var(--accent-ink); }
+.pr-commits ol { list-style: none; margin: 6px 0 0; padding: 0; display: grid; gap: 4px; }
+.pr-commits li { display: grid; grid-template-columns: auto auto minmax(0, 1fr); align-items: baseline; gap: 6px; }
+.pr-commit-repo { font: 11.5px var(--mono); color: var(--repo-name); }
+.pr-commit-subject { overflow-wrap: anywhere; }
+.pr-commit-where { font: 11.5px var(--mono); color: var(--progress); }
+.pr-portions .pr-warn { margin: 6px 0; color: var(--progress); font-weight: 600; }
 
 /* Ready for QA / Ready for Release: the usual card list, with a "PR created" pane below it */
 .jira-col.split { overflow-y: auto; gap: 8px; }
@@ -1525,3 +1597,150 @@ dialog.pr-dialog form { padding: 0; }
 .pr-dialog footer { margin: 0; padding: 12px 24px; align-items: center; background: var(--surface); }
 .pr-hint { margin-right: auto; font-size: 12.5px; color: var(--muted); }
 .pr-dialog footer .btn { padding: 8px 18px; }
+
+/* ---- Releases page: GitHub release notes and where my tickets stand by them (layout shared with Coverage) ---- */
+.cov-dot.k-qa, .cov-dot.n-on_qa { background: #d98a00; }
+.cov-dot.k-prod, .cov-dot.n-released { background: var(--done); }
+.cov-dot.n-dropped { background: var(--blocked); }
+.cov-info-chip.bad { color: var(--blocked); border-color: color-mix(in srgb, var(--blocked) 50%, var(--line)); }
+.cov-info-chip.bad strong { color: var(--blocked); }
+.cov-detail .cov-flag.info { background: var(--surface-2); border-color: var(--line); }
+
+.rel-agree { margin: 12px; padding: 9px 14px; font-size: 15px; color: var(--done); border: 1px solid color-mix(in srgb, var(--done) 45%, var(--line)); border-radius: var(--radius);
+  background: color-mix(in srgb, var(--done) 10%, var(--surface)); }
+
+/* The three main tabs: Mismatches, Release notes, My tickets. */
+.rel-tabs { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 12px; border-bottom: 1px solid var(--line); }
+.rel-tab { display: inline-flex; align-items: center; gap: 8px; margin-bottom: -1px; padding: 9px 18px; font: 600 15px var(--font); color: var(--muted);
+  background: none; border: 1px solid transparent; border-bottom: 0; border-radius: var(--radius) var(--radius) 0 0; cursor: pointer; }
+.rel-tab:hover { color: var(--ink); }
+.rel-tab.on { color: var(--ink); background: var(--surface); border-color: var(--line); box-shadow: inset 0 2px 0 var(--accent); }
+.rel-tab-count { min-width: 24px; padding: 0 7px; text-align: center; font: 600 12px var(--mono); color: var(--muted); border: 1px solid var(--line); border-radius: 999px; }
+.rel-tab-count.bad { color: var(--blocked); border-color: color-mix(in srgb, var(--blocked) 55%, var(--line)); background: color-mix(in srgb, var(--blocked) 12%, transparent); }
+
+/* A Mismatches row: what the notes and Timeline each say; why they disagree is in the ticket view on the right. */
+.cov-dot.m-missing { background: var(--blocked); }
+.cov-dot.m-warn { background: #d98a00; }
+.cov-dot.m-info { background: var(--skipped); }
+.rel-mm-li { align-items: start; }
+/* The ticket number and its Timeline button (↗) side by side in the list rows. */
+.rel-mm-li, .rel-tk-li { grid-template-columns: 10px auto minmax(0, 1fr) auto; }
+.rel-num { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.rel-num .open-tl { margin-left: 0; }
+.rel-mm-li .cov-dot, .rel-mm-li .cov-li-num, .rel-mm-li .badge { margin-top: 3px; }
+.rel-mm-says { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin: 2px 0; font-size: 12px; }
+.rel-side { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
+.rel-side-repo { display: inline-flex; align-items: center; gap: 4px; }
+.rel-side-name { color: var(--repo-name); font-weight: 600; }
+
+/* Both sides of a mismatch, highlighted: the notes' state and Timeline's stage, each in its own colour. */
+.rel-pill { display: inline-block; padding: 0 9px; font: 700 12px/1.6 var(--font); white-space: nowrap; border: 1px solid currentColor; border-radius: 999px;
+  background: color-mix(in srgb, currentColor 16%, transparent); }
+.rel-pill.ns-dropped, .rel-pill.st-blocked { color: var(--blocked); }
+.rel-pill.ns-on_qa, .rel-pill.st-qa { color: var(--progress); }
+.rel-pill.ns-released, .rel-pill.st-live { color: var(--done); }
+.rel-pill.st-approved { color: var(--accent-ink); }
+.rel-pill.st-dev { color: var(--violet-ink); }
+.rel-pill.ns-none, .rel-pill.st-unknown { color: var(--muted); }
+.rel-vs { font: 800 15px var(--font); color: var(--muted); }
+.rel-vs.missing { color: var(--blocked); }
+.rel-vs.warn { color: var(--progress); }
+.rel-ticket .cov-head .rel-pill { font-size: 13px; padding: 1px 11px; }
+
+.rel-controls { display: flex; flex-direction: column; gap: 8px; padding: 10px 10px 0; }
+.rel-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; }
+.rel-seg { display: inline-flex; border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
+.rel-seg button { padding: 5px 11px; font: 600 13px var(--font); color: var(--muted); background: var(--surface); border: 0; border-left: 1px solid var(--line); cursor: pointer; }
+.rel-seg button:first-child { border-left: 0; }
+.rel-seg button:hover { color: var(--ink); }
+.rel-seg button.on { color: var(--on-accent); background: var(--accent); }
+.rel-controls[hidden] { display: none; }
+.rel-mine-filter { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); cursor: pointer; }
+.rel-layout .cov-search { margin: 10px; }
+
+.rel-li { grid-template-columns: 10px minmax(0, 1fr) auto; }
+.rel-li-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.rel-li-date { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 14px; }
+.rel-li-tag { font-family: var(--mono); }
+.rel-kind-pill { padding: 0 7px; font: 600 11px var(--font); border: 1px solid currentColor; border-radius: 999px; }
+.rel-kind-pill.qa, .badge.rel-kind.qa { color: #d98a00; background: color-mix(in srgb, #d98a00 14%, var(--surface)); }
+.rel-kind-pill.prod, .badge.rel-kind.prod { color: var(--done); background: color-mix(in srgb, var(--done) 14%, var(--surface)); }
+.rel-current { padding: 0 7px; font: 600 11px var(--font); color: var(--accent-ink); border: 1px solid currentColor; border-radius: 999px; }
+.rel-li-sub { display: flex; align-items: baseline; gap: 8px; min-width: 0; font-size: 12px; color: var(--muted); }
+.rel-li-repo { margin-left: 4px; font-weight: 700; color: var(--repo-name); white-space: nowrap; }
+.rel-li-counts { display: inline-flex; align-items: center; gap: 6px; }
+.rel-count, .rel-mine-count { min-width: 26px; padding: 0 7px; text-align: center; font: 600 12px var(--mono); border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
+.rel-mine-count { color: var(--accent-ink); border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.rel-mine-count.flagged { color: var(--blocked); border-color: color-mix(in srgb, var(--blocked) 55%, var(--line)); background: color-mix(in srgb, var(--blocked) 12%, transparent); }
+
+.rel-card .cov-head { align-items: center; }
+.rel-date { font-size: 22px; font-weight: 700; color: var(--ink); }
+.rel-tag { font-weight: 600; color: var(--ink); }
+.rel-repo-name { font-size: 16px; font-weight: 600; color: var(--repo-name); }
+.rel-gh { margin-left: auto; font-size: 14px; color: var(--accent-ink); text-decoration: none; }
+.rel-gh:hover { text-decoration: underline; }
+.rel-sub { margin: 0 0 10px; font-size: 14px; }
+.rel-sum { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; }
+.rel-load { padding: 4px 12px; font-size: 13px; }
+.rel-note { display: flex; flex-direction: column; gap: 8px; }
+.rel-entry, .rel-free { padding: 8px 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface-2); }
+.rel-free { background: none; border-style: dashed; }
+.rel-note-head { display: flex; align-items: center; gap: 8px; margin: 6px 0 0; font: 600 12px var(--font); letter-spacing: 0.05em; text-transform: uppercase; color: var(--muted); }
+.rel-note-head:first-child { margin-top: 0; }
+.rel-note-head.mine { color: var(--accent-ink); }
+.rel-note-head .count { padding: 0 8px; font: 600 11px var(--mono); color: var(--muted); border: 1px solid var(--line); border-radius: 999px; background: var(--surface); }
+.rel-entry.mine { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); box-shadow: inset 3px 0 0 var(--accent); }
+.rel-entry.flagged { border-color: color-mix(in srgb, var(--blocked) 55%, var(--line)); box-shadow: inset 3px 0 0 var(--blocked); }
+.rel-entry-head { display: flex; align-items: baseline; gap: 8px 10px; flex-wrap: wrap; }
+.rel-entry-title { flex: 1 1 260px; min-width: 0; font-size: 16px; font-weight: 600; }
+/* Entries are many: a note-sized number, not the big header one cov-card gives an .issue. */
+.cov-detail .cov-card .rel-entry .issue { font-size: 17px; font-weight: 700; }
+.rel-entry-status { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.rel-entry .cov-flags { margin: 6px 0 2px; }
+.rel-entry .body.rich, .rel-free .body.rich, .rel-said .body.rich { margin-top: 4px; font-size: 14px; }
+.rel-yours { padding: 1px 9px; font: 600 12px var(--font); color: var(--accent-ink); background: color-mix(in srgb, var(--accent) 12%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 55%, var(--line)); border-radius: 999px; cursor: pointer; }
+.rel-yours:hover { background: color-mix(in srgb, var(--accent) 22%, transparent); }
+.rel-yours.ignored { color: var(--muted); background: transparent; border-color: var(--line); border-style: dashed; }
+.rel-yours.ignored:hover { color: var(--ink); background: var(--surface-2); }
+
+/* the ignore list: a ticket taken off the page by hand */
+.rel-ticket .cov-head .more-btn { margin-left: auto; }
+.rel-ticket .more-btn { opacity: .45; }
+.rel-ticket:hover .more-btn, .rel-ticket .more-btn:focus-visible, .rel-ticket .more-btn[aria-expanded] { opacity: 1; }
+.rel-ignored-bar { display: flex; align-items: center; gap: 12px; margin: 0 0 10px; padding: 8px 12px; border: 1px dashed var(--line); border-radius: var(--radius); background: var(--surface-2); }
+.rel-ignored-bar p { flex: 1; margin: 0; font-size: 14px; }
+.rel-ignored-bar q { font-style: italic; }
+.rel-ticket.ignored .cov-flags { opacity: .7; }
+.cov-dot.n-ignored { background: transparent; border: 1.5px dashed var(--skipped); }
+.rel-ig-why { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--muted); }
+
+/* A ticket's releases per repository: QA (amber) and production (green), each in its own section. */
+.rel-stages { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px; margin: 10px 0 4px; }
+.rel-stage { --c: var(--line); min-width: 0; padding: 8px 12px 10px; border: 1px solid color-mix(in srgb, var(--c) 40%, var(--line)); border-left: 4px solid var(--c);
+  border-radius: var(--radius); background: color-mix(in srgb, var(--c) 8%, var(--surface)); }
+.rel-stage.qa { --c: var(--progress); }
+.rel-stage.prod { --c: var(--done); }
+.rel-stage h5 { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; font: 700 12px var(--font); letter-spacing: 0.05em; text-transform: uppercase; color: var(--c); }
+.rel-stage h5 .count { padding: 0 8px; font: 600 11px var(--mono); color: var(--c); border: 1px solid color-mix(in srgb, var(--c) 50%, var(--line)); border-radius: 999px; }
+.rel-stage-note { margin: 8px 0 0; font-size: 13px; color: var(--muted); }
+.rel-trail { display: flex; flex-wrap: wrap; gap: 6px; }
+.rel-chip { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 0 6px; max-width: 100%; padding: 2px 10px; font: 13px var(--font); color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 12px; cursor: pointer; text-align: left; }
+.rel-chip strong { font-weight: 700; }
+.rel-chip strong, .rel-chip strong span, .rel-chip small, .rel-chip .rel-kind-pill { white-space: nowrap; }
+.rel-chip.run strong { white-space: normal; }
+.rel-chip small { font: 11px var(--mono); color: var(--muted); }
+.rel-chip:hover { border-color: var(--accent); }
+.rel-chip.qa { border-color: color-mix(in srgb, var(--progress) 60%, var(--line)); background: color-mix(in srgb, var(--progress) 14%, var(--surface)); }
+.rel-chip.qa .rel-chip-mark { color: var(--progress); }
+.rel-chip.prod { border-color: color-mix(in srgb, var(--done) 60%, var(--line)); background: color-mix(in srgb, var(--done) 14%, var(--surface)); }
+.rel-chip.prod .rel-chip-mark { color: var(--done); }
+.rel-chip.run small { font-family: var(--font); }
+.rel-chip.skipped { color: var(--blocked); border-style: dashed; border-color: color-mix(in srgb, var(--blocked) 60%, var(--line)); background: color-mix(in srgb, var(--blocked) 8%, var(--surface)); }
+.rel-chip.skipped .rel-chip-mark { color: var(--blocked); }
+.rel-said { margin-top: 12px; padding-top: 8px; border-top: 1px solid var(--line); }
+.rel-said p { margin: 0; font-size: 13px; }
+.rel-none { margin: 12px 0 0; }
+@media (max-width: 640px) {
+  .rel-gh { margin-left: 0; }
+  .rel-tab { padding: 8px 12px; font-size: 14px; }
+}

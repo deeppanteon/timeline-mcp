@@ -4,8 +4,12 @@
 const STAGES = ["RSD", "Estimate", "Development", "Testing", "QA", "Live"];
 const STAGE_SHORT = ["RSD", "Est", "Dev", "Test", "QA", "Live"];
 
-const view = document.getElementById("view");
-const meta = document.getElementById("meta");
+// The page area. Each visit to a page draws into its own container (see route): a page that is still loading
+// when you move on keeps drawing into its own, now detached, container and never over the page you went to.
+// Page functions take theirs once, at the start, with `const view = currentView();`.
+const main = document.getElementById("view");
+let pageEl = main;
+const currentView = () => pageEl;
 const timelineUrls = new Map(); // issue number -> its Timeline URL, learned from every API response
 const cache = { supportIds: null, jiraMine: null, jiraSupport: null, watched: new Set(), planner: null, statuses: new Map(), boards: null, projects: null, projectTasks: new Map(), workflows: null, guard: null };
 
@@ -208,11 +212,16 @@ function avatar(name, photo, title) {
 }
 
 function showError(error) {
-  put(view, h("p", { class: "error", role: "alert" }, error.message || String(error)));
+  put(currentView(), h("p", { class: "error", role: "alert" }, error.message || String(error)));
+}
+
+// A page's loading line; while one is on the page the bar under the header runs too (style.css).
+function loader(text) {
+  return h("p", { class: "note page-loading", role: "status" }, text);
 }
 
 function loading(text) {
-  put(view, h("p", { class: "note" }, text));
+  put(currentView(), loader(text));
 }
 
 // ---- stage rail -----------------------------------------------------------
@@ -256,10 +265,7 @@ async function loadStatuses(ids) {
 // ---- board ----------------------------------------------------------------
 async function getPlanner(force) {
   if (!cache.planner || force) cache.planner = await api(force ? "/api/planner?refresh=1" : "/api/planner");
-  const p = cache.planner;
-  const now = p.periods.now.tasks.length;
-  meta.textContent = `User ${p.user_id} · ${niceDate(p.today)} · ${now} task${now === 1 ? "" : "s"} now`;
-  return p;
+  return cache.planner;
 }
 
 function flagBadge(flag) {
@@ -284,6 +290,7 @@ function taskCard(task, boards) {
 }
 
 async function showPlanner(force) {
+  const view = currentView();
   loading("Loading your planner…");
   const [p, boards] = await Promise.all([getPlanner(force), getBoards(), getWorkflows(force)]);
   // Stages aren't in the planner response: fetch them first so each card is drawn once, final.
@@ -447,6 +454,7 @@ const recordSnapshot = () => api("/api/snapshot", { method: "POST", headers: { "
 // `check` fetches the planner from Timeline first, so a task added a minute
 // ago shows up; otherwise this only reads what the background check stored.
 async function showChanges(quiet = false, check = false) {
+  const view = currentView();
   clearTimeout(changesTimer);
   if (!quiet) loading(check ? "Checking the planner…" : "Loading planner history…");
   let checkError = "";
@@ -510,6 +518,7 @@ async function showChanges(quiet = false, check = false) {
   if (history.changes.length) {
     try { localStorage.setItem("changesSeenAt", history.changes[0].taken_at); } catch { /* storage blocked */ }
   }
+  if (!view.isConnected) return;  // you moved on while this loaded
   // The dashboard checks the planner in the background; pick up what it found.
   changesTimer = setTimeout(() => {
     if (location.hash === "#/changes") showChanges(true).catch(() => {});
@@ -630,12 +639,12 @@ function valueTone(text) {
   return "";
 }
 
-function changePills(e) {
+function changePills(e, label = true) {
   const dated = /deadline|date/i.test(e.field_name);
   const show = (v) => (v ? (dated ? niceDate(v, false) : v) : "—");
   const status = e.kind === "status";
   return h("div", { class: "tl-change" },
-    status ? null : h("span", { class: "tl-field" }, e.field_name),
+    status || !label ? null : h("span", { class: "tl-field" }, e.field_name),
     h("span", { class: `tl-pill was ${status ? valueTone(e.old_value || "") : ""}` }, show(e.old_value)),
     h("span", { class: "tl-arrow", "aria-hidden": "true" }, "→"),
     h("span", { class: `tl-pill now ${status ? valueTone(e.new_value || "") : ""}` }, show(e.new_value)));
@@ -751,6 +760,7 @@ function openWatchlist(initial, onClose) {
 }
 
 async function showTimeline(force) {
+  const view = currentView();
   const token = ++eventsToken;
   stopLive();
   loading(force ? "Syncing watched tasks…" : "Loading the timeline…");
@@ -902,13 +912,10 @@ async function showTimeline(force) {
   put(view, h("div", { class: "tl-page" },
     h("div", { class: "tl-head" }, summary, h("div", { class: "tl-controls" }, kindFilters, search, watchlistButton)),
     chips, feed, empty, more));
-  startLive(marker, liveRefresh);
+  if (view.isConnected) startLive(marker, liveRefresh);  // not for a page you already left
 }
 
-// ---- release --------------------------------------------------------------
-// Pending duell-admin PRs, grouped by the branch they merge into.
-const VERDICT_CLASS = { ready: "ok", "needs notes": "soon", blocked: "overdue" };
-
+// ---- small shared helpers ------------------------------------------------------
 function parseIds(text) {
   return [...new Set((text.match(/\/edit\/(\d+)|\b\d{2,}\b/g) || []).map((m) => m.replace("/edit/", "")))];
 }
@@ -918,96 +925,9 @@ function clock(iso) {
   return Number.isNaN(d.getTime()) ? "" : d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
 }
 
-function prCard(pr) {
-  const checks = pr.checks;
-  const ci = checks.failed.length ? `CI failing: ${checks.failed.join(", ")}`
-    : checks.pending.length ? "CI running"
-    : checks.total ? "CI passed" : "No CI";
-  const notes = [...pr.problems];
-  if (pr.base === "master" && pr.via_qa === "no") notes.unshift("Direct to master, not via QA");
-  if (pr.base === "master" && pr.via_qa === "partly") {
-    const n = pr.commits_not_on_qa;
-    notes.unshift(n ? `${n} commit${n === 1 ? "" : "s"} not on qa-release yet` : "Latest commits aren't on qa-release");
-  }
-  if (pr.verdict === "blocked") notes.unshift(pr.reason);
-  // The task's workflow should be at the matching release step.
-  const flow = pr.issue_id && cache.workflows && cache.workflows.get(String(pr.issue_id));
-  const BEFORE_QA = ["intake", "estimate", "develop", "review", "release_qa"];
-  if (flow && flow.state === "active" && pr.base === "qa-release" && BEFORE_QA.includes(flow.step)) {
-    notes.push(`Workflow is still at ${flow.step_title}`);
-  }
-  if (flow && flow.state === "active" && pr.base === "master" && ![ "release_prod", "close", "prod_fix", "release_hotfix"].includes(flow.step)) {
-    notes.push(`Workflow is at ${flow.step_title}, not Release to prod`);
-  }
-  const stage = pr.status && !pr.status.error ? pr.status.stage_status : null;
-  return h("article", { class: "card pr" },
-    h("div", { class: "head" },
-      h("a", { href: pr.url, target: "_blank", rel: "noopener noreferrer", class: "issue" }, `PR ${pr.number} ↗`),
-      pr.issue_id ? h("a", { href: `#/task/${pr.issue_id}`, class: "issue" }, `#${pr.issue_id}`) : h("span", { class: "badge" }, "hotfix"),
-      h("span", { class: `badge ${VERDICT_CLASS[pr.verdict]}` }, pr.verdict),
-      flow ? h("a", { href: `#/task/${pr.issue_id}`, class: `pill ${flow.status.code}`, title: flow.status.label }, flow.status.short) : null),
-    h("p", { class: "title" }, pr.title),
-    h("p", { class: "stage" },
-      [`@${pr.author}`, `${pr.age_days ?? "?"}d`, ci, stage && `Timeline: ${stage}`].filter(Boolean).join(" · ")),
-    notes.length ? h("ul", { class: "problems" }, notes.map((n) => h("li", {}, n))) : null,
-    pr.body ? h("pre", { class: "body pr-body" }, pr.body) : h("p", { class: "note" }, "No description."));
-}
-
-function renderPrs(report, results, onChange) {
-  put(results, guardPanel(report.guard, onChange), h("div", { class: "pr-columns" }, ["qa-release", "master"].map((base) => {
-    const prs = report.prs[base];
-    return h("section", { class: "lane" },
-      h("h2", {}, `Into ${base}`, h("span", { class: "count" }, prs.length)),
-      prs.length ? prs.map(prCard) : h("p", { class: "note" }, "No pending PRs."));
-  })));
-}
-
-async function checkRelease(results, stamp, button, fetchFresh) {
-  button.disabled = true;
-  stamp.textContent = fetchFresh ? "Fetching from GitHub… (about 10 s)" : "Loading…";
-  try {
-    let { report } = await api("/api/release");
-    // An old report would say "all PRs in place" about yesterday, so a stale one is rebuilt.
-    const stale = report && Date.now() - new Date(report.generated_at) > RELEASE_STALE_MS;
-    if (!report || fetchFresh || stale) {
-      stamp.textContent = "Starting…";
-      const started = Date.now();
-      const poll = setInterval(async () => {  // shows which step the build is on
-        try {
-          const { step } = await api("/api/release/progress");
-        } catch { /* the build request reports real errors */ }
-      }, 700);
-      try {
-        ({ report } = await api("/api/release", { method: "POST", headers: { "X-Timeline-Desk": "1" } }));
-      } finally {
-        clearInterval(poll);
-      }
-    }
-    await getWorkflows(true);
-    renderPrs(report, results, () => checkRelease(results, stamp, button, true));
-    await getGuard();
-    setStamp(stamp, report.generated_at);
-  } catch (error) {
-    stamp.textContent = "";
-    put(results, h("p", { class: "error", role: "alert" }, error.message));
-  } finally {
-    button.disabled = false;
-  }
-}
-
-async function showRelease(force) {
-  const results = h("div", { id: "release-results" });
-  const stamp = h("span", { class: "stamp" });
-  const check = h("button", { type: "button", class: "btn ghost" }, "Check again");
-  check.addEventListener("click", () => checkRelease(results, stamp, check, true));
-  put(view, h("div", { class: "toolbar" }, check, stamp), results);
-  await checkRelease(results, stamp, check, Boolean(force));
-}
-
 // ---- PR guard: does each ticket's stage match its pull requests? ---------------
-// QA in progress needs a PR into qa-release; QA done / live pending one into master;
-// live a merged one. The report is built with the Release page (see release_check.pr_guard).
-const RELEASE_STALE_MS = 10 * 60 * 1000;
+// QA in progress needs a PR into qa-release; QA done / live pending one into master; live only shows a PR
+// that is still open. Shown as badges on planner cards and as the Pull requests box (see release_check.pr_guard).
 const GUARD_STALE_MS = 30 * 60 * 1000;
 const GUARD_RETRY_MS = 10 * 60 * 1000;
 const GUARD_BADGE = { ok: ["PRs ok", "ok"], warn: ["Check PR", "soon"], missing: ["No PR", "overdue"] };
@@ -1026,7 +946,7 @@ async function getGuard() {
 const guardSlot = (issue) => h("span", { class: "pr-slot", "data-issue": String(issue) });
 const guardBox = (issue, title) => h("section", { class: "wf pr-box", "data-issue": String(issue), "data-title": title || "", hidden: true });
 
-// The row with the live list of open PRs applied, so a PR made after the last release report counts at once.
+// The row with the live list of open PRs applied, so a PR made after the last guard report counts at once.
 const LEVEL_RANK = { ok: 0, warn: 1, missing: 2 };
 function withLivePrs(row) {
   if (!openPrs.loaded || !openPrs.map.size) return row;
@@ -1050,7 +970,7 @@ function withLivePrs(row) {
 function guardBadge(row) {
   const [text, tone] = GUARD_BADGE[row.level];
   const checked = cache.guard && cache.guard.at ? ` · checked ${ago(cache.guard.at)}` : "";
-  return h("a", { class: `badge ${tone}`, href: row.level === "ok" ? "#/release" : `#/task/${row.issue_id}`, title: `${row.summary}${checked}` }, text);
+  return h("a", { class: `badge ${tone}`, href: `#/task/${row.issue_id}`, title: `${row.summary}${checked}` }, text);
 }
 
 function fillGuardSlots() {
@@ -1079,7 +999,7 @@ async function refreshGuard(quiet) {
   if (guardState.busy) return;
   guardState.busy = true;
   try {
-    await api("/api/release", { method: "POST", headers: { "X-Timeline-Desk": "1" } });
+    await api("/api/pr-guard", { method: "POST", headers: { "X-Timeline-Desk": "1" } });
     await getGuard();
     fillGuardSlots();
   } catch (error) {
@@ -1099,14 +1019,14 @@ const LEVEL_ICON = { ok: ["✓", "Fine"], warn: ["!", "Check"], missing: ["✕",
 const prIcon = (level) => h("span", { class: `pr-ico ${level}`, role: "img", "aria-label": LEVEL_ICON[level][1], title: LEVEL_ICON[level][1] }, LEVEL_ICON[level][0]);
 
 function checkLine(row, check, title, onChange) {
-  // The release report can be up to half an hour old; the live list of open PRs wins over its "no PR yet".
+  // The guard report can be up to half an hour old; the live list of open PRs wins over its "no PR yet".
   const live = !check.pr && openPrs.map.get(openPrKey(check.repo, row.issue_id, check.base));
   if (live) check = { ...check, level: "warn", can_create: false, pr: { number: live.number, url: live.url, state: "open" } };
   const pr = check.pr;
   const link = pr && pr.url && /^https:\/\//.test(pr.url) ? h("a", { href: pr.url, target: "_blank", rel: "noopener noreferrer" }, `PR ${pr.number} ↗`) : null;
   let text;
   if (pr) text = pr.state === "merged" ? "merged" : "open, not merged yet";
-  else if (check.level === "ok") text = check.message.charAt(0).toLowerCase() + check.message.slice(1);
+  else if (check.level !== "missing") text = check.message.charAt(0).toLowerCase() + check.message.slice(1);
   else text = check.no_branch ? "no PR, and no branch yet" : "no PR yet";
   const create = check.can_create && !openPrs.loaded
     ? h("span", { class: "pr-checking", "aria-busy": "true", title: "Checking GitHub for an open PR…" }, spinner(), " Checking PRs…")
@@ -1128,7 +1048,8 @@ function guardCell(row, section, title, onChange) {
   const nowhere = section.level === "missing" && !section.checks.length;
   let body;
   if (section.level === "none" || section.level === "unknown") {
-    body = h("p", { class: "pr-cell-note", title: section.note }, prIcon(section.level), section.level === "none" ? "Not used here" : "Couldn't check");
+    const text = section.level === "unknown" ? "Couldn't check" : section.present ? "Nothing to check yet" : "Not used here";
+    body = h("p", { class: "pr-cell-note", title: section.note }, prIcon(section.level), text);
   } else if (nowhere) {
     body = h("p", { class: "pr-line missing" }, prIcon("missing"), h("span", { class: "pr-line-text" }, "No branch or PR yet"));
   } else {
@@ -1155,30 +1076,26 @@ function guardRows(rows, title, onChange) {
   }));
 }
 
-// "Release readiness" at the top of the Release page: tickets in QA or going live, and what their PRs look like.
-function guardPanel(guard, onChange) {
-  if (!guard) return null;
-  const rows = guard.rows.map(withLivePrs);
-  const ok = rows.filter((r) => r.level === "ok").length, warn = rows.filter((r) => r.level === "warn").length, missing = rows.filter((r) => r.level === "missing").length;
-  const need = rows.filter((r) => r.level !== "ok");
-  const fine = rows.filter((r) => r.level === "ok");
-  const count = missing + warn;
-  const verdict = !guard.checked ? "None of your tickets are in QA or waiting to go live."
-    : count ? `${count} ticket${count === 1 ? " needs" : "s need"} action, ${ok} ${ok === 1 ? "is" : "are"} fine.`
-    : `All ${guard.checked} tickets have the PRs they need.`;
-  return h("section", { class: `pr-guard ${missing ? "missing" : warn ? "warn" : "ok"}`, "aria-label": "Release readiness" },
-    h("h2", {}, "Release readiness"),
-    h("p", { class: "summary" }, verdict),
-    h("p", { class: "pr-legend" },
-      [["ok", "fine"], ["warn", "check"], ["missing", "missing"], ["none", "not used here"]].map(([level, text]) => h("span", {}, prIcon(level), ` ${text}`))),
-    guard.timeline_error ? h("p", { class: "error", role: "alert" }, `Timeline stages are missing (${guard.timeline_error}), so tickets could not be checked.`) : null,
-    Object.entries(guard.errors || {}).map(([repo, message]) => h("p", { class: "error", role: "alert" }, `${repo} could not be checked: ${message}`)),
-    need.length ? [h("h3", { class: "pr-group" }, "Needs action"), guardRows(need, null, onChange)] : null,
-    fine.length ? h("details", { class: "pr-fine" }, h("summary", {}, `${fine.length} ticket${fine.length === 1 ? "" : "s"} fine`), guardRows(fine, null, onChange)) : null,
-    h("p", { class: "note" }, "Only your tickets: the ones in your planner, on your watchlist or with a workflow. Each line names the branch it checks (→ qa-release is the QA server; → master in duell-admin and → prod-release in duell-pos are Production). The branch in a cell's header is the ticket's own branch. Checked from each ticket's Timeline stage against the branches and PRs in both repositories. The desk never pushes: a branch has to be on GitHub before a PR can be created."));
+// One Create PR at a time: preparing the draft takes a few seconds (git fetch and GitHub lookups), and a click on
+// another Create PR meanwhile would start a second one. While one runs, the others are dimmed (body.pr-busy).
+let prBusy = null;
+async function createPr(repo, issue, title, base) {
+  if (prBusy) {
+    toast(`Still preparing the PR for #${prBusy}. Wait for its dialog.`, true);
+    return false;
+  }
+  prBusy = issue;
+  document.body.classList.add("pr-busy");
+  toast(`Preparing the PR for #${issue} into ${repo} ${base}: fetching the branch and reading its earlier PRs on GitHub…`);
+  try {
+    return await openPr(repo, issue, title, base);
+  } finally {
+    prBusy = null;
+    document.body.classList.remove("pr-busy");
+  }
 }
 
-async function createPr(repo, issue, title, base) {
+async function openPr(repo, issue, title, base) {
   let draft;
   try {
     draft = await api(`/api/pr/draft?repo=${encodeURIComponent(repo)}&issue=${encodeURIComponent(issue)}&base=${encodeURIComponent(base)}&title=${encodeURIComponent(title || "")}`);
@@ -1223,7 +1140,8 @@ function prDialog(draft) {
     const branch = h("select", { id: "pr-branch", "aria-label": "Branch" }, draft.branches.map((b) => h("option", { value: b, selected: b === draft.head }, b)));
     const problem = h("p", { class: "tl-modal-problem", role: "alert", hidden: true });
     const cancel = () => dialog.close();
-    // Asks Claude (claude -p, no tools) to word the description from the ticket title and the branch's commit messages.
+    const introBase = `Opens a pull request on GitHub in ${draft.repo} for #${draft.issue_id}. Nothing is pushed or merged.`;
+    const intro = h("p", { class: "tl-modal-text pr-intro" }, `${introBase} ${PR_SOURCE_TEXT[draft.source] || `Description taken from ${draft.source}.`}`);
     const preview = h("div", { class: "pr-preview", hidden: true });
     const tabWrite = h("button", { type: "button", class: "pr-tab", role: "tab", "aria-selected": "true" }, "Write");
     const tabPreview = h("button", { type: "button", class: "pr-tab", role: "tab", "aria-selected": "false" }, "Preview");
@@ -1232,7 +1150,7 @@ function prDialog(draft) {
       tabPreview.setAttribute("aria-selected", String(previewing));
       body.hidden = previewing;
       preview.hidden = !previewing;
-      ai.hidden = previewing;
+      aiBar.hidden = previewing;
       tools.hidden = previewing;
       if (previewing) put(preview, body.value.trim() ? markdown(body.value, { github: true }) : h("p", { class: "note" }, "Nothing to preview."));
       else body.focus();
@@ -1274,7 +1192,16 @@ function prDialog(draft) {
       TOOLS.map(([glyph, name, run]) => h("button", { type: "button", class: "pr-tool", title: name, "aria-label": name, onclick: run }, glyph)));
     tabWrite.addEventListener("click", () => showTab(false));
     tabPreview.addEventListener("click", () => showTab(true));
-    const ai = h("button", { type: "button", class: "btn ghost small", title: entities ? "Sends the ticket title, the branch's commit messages and the diffs of changed entity files to Claude" : "Sends the ticket title and the branch's commit messages to Claude" }, "✨ Write with AI");
+    // Two ways to have Claude (claude -p, no tools) word the description: the whole ticket (task text, conversation
+    // and every commit of it in both repositories, released or not) or only the commits this PR brings.
+    const AI_SCOPES = {
+      full: { label: "✨ Full task", count: "total",
+        title: "The whole ticket: the task description, its conversation and every commit of it in both repositories, released or not" },
+      unreleased: { label: "✨ Unreleased only", count: "this_pr",
+        title: "Only this PR's commits, the ones not on the target branch yet (the task text is background)" },
+    };
+    const ai = Object.fromEntries(Object.entries(AI_SCOPES).map(([scope, s]) => [scope, h("button", { type: "button", class: "btn ghost small", title: s.title }, s.label)]));
+    const aiBar = h("div", { class: "pr-ai" }, ai.full, ai.unreleased);
     // What the branch changes against the base: .env.dist variables (added to the description with empty
     // values) and Doctrine entities (the AI writes their SQL).
     const findings = h("div", { class: "pr-findings", hidden: true });
@@ -1297,27 +1224,95 @@ function prDialog(draft) {
       findings.hidden = !lines.length;
     };
     showFindings(draft.analysis, draft.warnings, 0);
-    ai.addEventListener("click", async () => {
-      ai.disabled = true;
-      ai.textContent = "Writing… (up to a minute)";
+    // Every commit of the ticket, marked by where it is against this PR's target: what each AI button writes from.
+    const STATE_TEXT = { this_pr: "In this PR", pending: "Not released", released: "Released", unknown: "Unknown" };
+    const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+    const portionBox = h("div", { class: "pr-findings pr-portions" });
+    let portion = null;
+    let loads = 0;
+    let writing = false;
+    const labelButtons = () => {
+      for (const [scope, s] of Object.entries(AI_SCOPES)) {
+        const n = portion ? portion.counts[s.count] : null;
+        ai[scope].textContent = n === null ? s.label : `${s.label} · ${plural(n, "commit")}`;
+        ai[scope].disabled = writing || n === 0 || (scope === "full" && portion !== null && portion.comments === null);
+        ai[scope].title = n === 0 && scope === "unreleased" ? `This PR brings no commits of #${draft.issue_id}` : s.title;
+      }
+    };
+    // Where a not-released commit is: "tr-2213", or "duell-admin 5374-x" when it is in the other repository.
+    const holders = (cm) => (cm.branches || []).slice(0, 3).map((b) => (cm.repo === draft.repo ? b : `${cm.repo} ${b}`));
+    const showPortions = (p) => {
+      portion = p;
+      labelButtons();
+      const c = p.counts;
+      const stages = [...new Set(Object.keys(c.repos).map((name) => p.stages[name]).filter(Boolean))].join(" / ");
+      const elsewhere = [...new Set(p.commits.filter((cm) => cm.state === "pending").flatMap(holders))];
+      const meaning = {
+        this_pr: `in this PR, not on ${draft.base} yet`,
+        pending: `not released and not in this PR${elsewhere.length ? `: on ${elsewhere.join(", ")}` : ""}`,
+        released: draft.base === "qa-release" ? "already on qa-release or production" : `already on ${stages || draft.base}`,
+        unknown: "repository not read",
+      };
+      const repos = Object.entries(c.repos).map(([name, n]) => `${name} ${n}`).join(" · ");
+      put(portionBox,
+        h("h3", {}, `Commits of #${draft.issue_id}`),
+        h("p", {}, `${plural(c.total, "commit")}${repos ? ` (${repos})` : ""}${p.comments === null ? "" : `, ${plural(p.comments, "comment")} on the task`}.`),
+        p.ahead === 0 ? h("p", { class: "pr-warn" }, `${branch.value} is already fully in ${draft.base}, so a PR from it would be empty.`
+          + (c.pending ? ` ${c.pending === 1 ? "The commit that is not released is" : "The commits that are not released are"} on another branch: that branch needs its own merge or PR.` : "")) : null,
+        h("ul", { class: "pr-portion-list" }, Object.keys(STATE_TEXT).filter((state) => c[state]).map((state) =>
+          h("li", {}, h("span", { class: `pr-state ${state}` }, `${c[state]} ${STATE_TEXT[state]}`), ` ${meaning[state]}`))),
+        h("p", { class: "note" }, `Full task writes from all ${plural(c.total, "commit")}; Unreleased only from the ${c.this_pr} in this PR.`),
+        p.comments === null ? h("p", { class: "note" }, "Full task needs the task from Timeline.") : null,
+        (p.warnings || []).map((w) => h("p", { class: "note" }, w)),
+        p.commits.length ? h("details", { class: "pr-commits" }, h("summary", {}, "Show the commits"),
+          h("ol", {}, p.commits.map((cm) => h("li", {},
+            h("span", { class: `pr-state ${cm.state}` }, STATE_TEXT[cm.state]),
+            h("span", { class: "pr-commit-repo" }, cm.repo),
+            h("span", { class: "pr-commit-subject", title: cm.date || null }, cm.subject,
+              holders(cm).length ? h("span", { class: "pr-commit-where" }, ` on ${holders(cm).join(", ")}`) : null))))) : null);
+    };
+    const loadPortions = async () => {
+      const mine = ++loads;  // a branch picked while the last one loads wins
+      portion = null;
+      labelButtons();
+      put(portionBox, h("p", { class: "pr-checking" }, h("span", { class: "cov-spin" }), "Reading the ticket's commits…"));
+      try {
+        const p = await api(`/api/pr/commits?repo=${encodeURIComponent(draft.repo)}&issue=${encodeURIComponent(draft.issue_id)}&base=${encodeURIComponent(draft.base)}&head=${encodeURIComponent(branch.value)}`);
+        if (mine === loads) showPortions(p);
+      } catch (error) {
+        if (mine === loads) put(portionBox, h("p", { class: "error" }, `Couldn't read the ticket's commits: ${error.message}`));
+      }
+    };
+    branch.addEventListener("change", loadPortions);
+    const write = async (scope) => {
+      writing = true;
+      labelButtons();
+      ai[scope].textContent = "Writing… (up to a minute)";
       problem.hidden = true;
       try {
         const r = await api("/api/pr/describe", {
           method: "POST",
           headers: { "X-Timeline-Desk": "1", "Content-Type": "application/json" },
-          body: JSON.stringify({ repo: draft.repo, issue: draft.issue_id, base: draft.base, head: branch.value, title: draft.ticket_title }),
+          body: JSON.stringify({ repo: draft.repo, issue: draft.issue_id, base: draft.base, head: branch.value, title: draft.ticket_title, scope }),
         });
         body.value = r.body;
         showFindings(r.analysis, r.warnings, r.sql);
-        toast(`Description written from ${r.commits} commit message${r.commits === 1 ? "" : "s"}. Check it before creating.`);
+        const from = scope === "full"
+          ? `the full task: ${plural(r.commits, "commit")} in ${Object.keys(r.counts.repos).length === 1 ? "1 repository" : `${Object.keys(r.counts.repos).length} repositories`} and ${plural(r.comments, "comment")}`
+          : `the unreleased part: this PR's ${plural(r.commits, "commit")}`;
+        intro.textContent = `${introBase} Written by AI from ${from}.`;
+        toast(`Description written from ${from}. Check it before creating.`);
       } catch (error) {
         problem.textContent = error.message;
         problem.hidden = false;
       } finally {
-        ai.disabled = false;
-        ai.textContent = "✨ Write with AI";
+        writing = false;
+        labelButtons();
       }
-    });
+    };
+    ai.full.addEventListener("click", () => write("full"));
+    ai.unreleased.addEventListener("click", () => write("unreleased"));
+    loadPortions();
     const form = h("form", { method: "dialog", onsubmit: (ev) => {
       ev.preventDefault();
       if (!title.value.trim()) { problem.textContent = "Give the PR a title."; problem.hidden = false; title.focus(); return; }
@@ -1333,7 +1328,7 @@ function prDialog(draft) {
         h("span", { class: "pr-chip repo" }, draft.repo),
         h("span", { class: "pr-chip issue" }, `#${draft.issue_id}`)),
       h("button", { type: "button", class: "tl-dialog-x", "aria-label": "Close", onclick: cancel }, "×")),
-    h("p", { class: "tl-modal-text pr-intro" }, `Opens a pull request on GitHub in ${draft.repo} for #${draft.issue_id}. Nothing is pushed or merged. ${PR_SOURCE_TEXT[draft.source] || `Description taken from ${draft.source}.`}`),
+    intro,
     h("div", { class: "pr-route" },
       h("div", { class: "pr-route-from" }, h("label", { for: "pr-branch" }, "From branch"), branch),
       h("span", { class: "pr-route-arrow", "aria-hidden": "true" }, "→"),
@@ -1342,20 +1337,21 @@ function prDialog(draft) {
     h("div", { class: "pr-side" },
     h("div", { class: "pr-desc-head" }, h("label", { for: "pr-title" }, "Title")),
     title,
+    portionBox,
     findings),
     h("div", { class: "pr-main" },
       h("div", { class: "pr-desc-head" },
         h("label", { for: "pr-desc" }, "Description"),
-        ai),
+        aiBar),
       h("div", { class: "pr-editor" },
         h("div", { class: "pr-bar" },
           h("div", { class: "pr-tabs", role: "tablist", "aria-label": "Description editor" }, tabWrite, tabPreview),
           tools),
         body,
         preview),
-      h("p", { class: "note pr-ai-note" }, entities
-        ? "Write with AI uses your Claude: it gets the ticket title, the commit messages and the diffs of changed entity files (for the SQL), nothing else."
-        : "Write with AI uses your Claude: it gets the ticket title and the commit messages, nothing else."))),
+      h("p", { class: "note pr-ai-note" }, "Write with AI uses your Claude. Full task gets the task description, its conversation and every commit "
+        + "of the ticket in both repositories; Unreleased only gets this PR's commits, with the task text as background."
+        + (entities ? " Both also get the diffs of changed entity files, for the SQL." : "")))),
     problem,
     h("footer", {},
       h("span", { class: "pr-hint" }, "Ctrl + Enter creates the PR"),
@@ -1469,11 +1465,14 @@ async function getProjects() {
 // Timeline's Support list isn't one of the project's tabs: it is asked for with its own flag.
 const SUPPORT_TAB = "Support";
 
-async function getProjectTasks(project, tab, refresh) {
-  const key = `${project.id}|${tab || ""}`;
+// With `everyone` the tab holds every open task, also those you are not subscribed to.
+async function getProjectTasks(project, tab, refresh, everyone = false) {
+  const key = `${project.id}|${tab || ""}|${everyone ? "all" : "mine"}`;
   if (refresh || !cache.projectTasks.has(key)) {
-    const query = tab === SUPPORT_TAB ? "?support=1" : tab ? `?tab=${encodeURIComponent(tab)}` : "";
-    cache.projectTasks.set(key, await api(`/api/project/${project.id}/tasks${query}`));
+    const params = new URLSearchParams(tab === SUPPORT_TAB ? { support: "1" } : tab ? { tab } : {});
+    if (everyone) params.set("all", "1");
+    const query = params.toString();
+    cache.projectTasks.set(key, await api(`/api/project/${project.id}/tasks${query ? `?${query}` : ""}`));
   }
   return cache.projectTasks.get(key);
 }
@@ -1595,6 +1594,7 @@ function taskRow(t, boards, support = false) {
 }
 
 async function showTaskList(refresh) {
+  const view = currentView();
   const projects = await getProjects();
   if (!projects.length) {
     put(view, h("p", { class: "note" }, 'No project set up. Add an "id" (the API project id) to a repo in timeline-desk.json.'));
@@ -1632,15 +1632,21 @@ async function showTaskList(refresh) {
       return el;
     };
     const search = h("input", { type: "text", placeholder: "Filter tasks or enter an ID…", "aria-label": "Filter tasks or enter an ID", value: listState.q, size: "22" });
-    search.addEventListener("input", () => { listState.q = search.value; saveList(); renderList(); });
+    const clearSearch = h("button", {
+      type: "button", class: "clear-x", "aria-label": "Clear filter", title: "Clear", hidden: !listState.q,
+      onclick: () => { search.value = ""; search.dispatchEvent(new Event("input")); search.focus(); },
+    }, "×");
+    search.addEventListener("input", () => { listState.q = search.value; clearSearch.hidden = !search.value; saveList(); renderList(); });
+    search.addEventListener("keydown", (e) => { if (e.key === "Escape" && search.value) clearSearch.click(); });
     const projectPicker = projects.length > 1
       ? h("select", { "aria-label": "Project", onchange: (e) => { listState.project = Number(e.target.value); listState.tab = null; saveList(); showTaskList(); } },
         projects.map((p) => h("option", { value: p.id, selected: p.id === project.id }, p.name)))
       : null;
     const summary = h("span", { class: "note" });
+    // All tasks: this tab's every open task, also those you are not subscribed to (asked from Timeline, not merged from other tabs).
     const allBox = h("input", { type: "checkbox" });
     allBox.checked = listState.all;
-    allBox.addEventListener("change", () => { listState.all = allBox.checked; saveList(); renderList(); });
+    allBox.addEventListener("change", () => { listState.all = allBox.checked; saveList(); load(data.tab); });
     const listEl = h("div", { class: "tlist" });
 
     const renderList = () => {
@@ -1653,9 +1659,9 @@ async function showTaskList(refresh) {
       // A typed filter also searches my other tabs, and an ID that is in none of them is looked up in Timeline.
       const seen = new Set(all.map((t) => t.issue_number));
       const others = [];
-      if (q || listState.all) {
+      if (q) {
         for (const [key, d] of cache.projectTasks) {
-          if (!key.startsWith(`${project.id}|`) || !d.groups || d.tab === data.tab || d.tab === SUPPORT_TAB) continue;
+          if (!key.startsWith(`${project.id}|`) || !key.endsWith("|mine") || !d.groups || d.tab === data.tab || d.tab === SUPPORT_TAB) continue;
           for (const g of d.groups) {
             const tasks = g.tasks.filter((t) => !seen.has(t.issue_number) && keep(t));
             tasks.forEach((t) => seen.add(t.issue_number));
@@ -1688,7 +1694,7 @@ async function showTaskList(refresh) {
         }
       }
       const late = all.filter((t) => t.deadline_flag === "overdue").length;
-      summary.textContent = `${shown} of ${all.length} task${all.length === 1 ? "" : "s"}${late ? ` · ${late} overdue` : ""}`;
+      summary.textContent = `${shown} of ${all.length} task${all.length === 1 ? "" : "s"}${listState.all ? " · everyone's" : ""}${late ? ` · ${late} overdue` : ""}`;
       put(listEl,
         shown ? h("div", { class: "trow thead", "aria-hidden": "true" },
           h("span"), h("span"), h("span", {}, "Task"), railKey(), h("span", {}, "Status"), h("span", {}, "Due"), h("span", {}, "Hours"), h("span", {}, "People"), h("span")) : null,
@@ -1713,32 +1719,33 @@ async function showTaskList(refresh) {
 
     put(body,
       h("div", { class: "list-head" },
-        h("div", { class: "list-title" }, h("h2", {}, "My tasks"),
+        h("div", { class: "list-title" }, h("h2", {}, listState.all ? "All tasks" : "My tasks"),
           sourceIcons(["live"]),
           projectPicker, summary),
         h("nav", { class: "subtabs", "aria-label": "Task tabs" }, tabs.map((t) => h("button", {
           type: "button", class: `subtab${t.name === SUPPORT_TAB ? " support" : ""}`, "aria-current": t.name === data.tab ? "page" : null, onclick: () => load(t.name),
         }, t.name, h("span", { class: "count" }, t.count)))),
         h("div", { class: "list-tools" },
-          h("div", { class: "filters" }, search, select("All tags", tagNames, "tag"), select("All statuses", stageNames, "stage"),
-            h("label", { class: "check" }, allBox, " All tasks")))),
+          h("div", { class: "filters" }, h("span", { class: "clearable" }, search, clearSearch), select("All tags", tagNames, "tag"), select("All statuses", stageNames, "stage"),
+            h("label", { class: "check", title: "Every open task in this tab, also those you are not subscribed to" }, allBox, " All tasks")))),
       listEl);
     renderList();
   };
 
   const load = async (tab, force) => {
-    put(body, h("p", { class: "note" }, "Loading your tasks…"));
+    const everyone = listState.all;
+    put(body, loader(everyone ? "Loading all tasks…" : "Loading your tasks…"));
     let data, base, support;
     try {
-      data = await getProjectTasks(project, tab, force);
+      data = await getProjectTasks(project, tab, force, everyone);
       // The project's own tabs, and the support list (its count, and which tasks to highlight).
-      base = tab === SUPPORT_TAB ? await getProjectTasks(project, null, force) : data;
-      support = tab === SUPPORT_TAB ? data : await getProjectTasks(project, SUPPORT_TAB, force).catch(() => null);
+      base = tab === SUPPORT_TAB ? await getProjectTasks(project, null, force, everyone) : data;
+      support = tab === SUPPORT_TAB ? data : await getProjectTasks(project, SUPPORT_TAB, force, everyone).catch(() => null);
     } catch (error) {
-      if (token === listToken) put(body, h("p", { class: "error", role: "alert" }, error.message));
+      if (token === listToken && everyone === listState.all) put(body, h("p", { class: "error", role: "alert" }, error.message));
       return;
     }
-    if (token !== listToken) return;
+    if (token !== listToken || everyone !== listState.all) return;  // the checkbox changed while this loaded
     listState.tab = data.tab;
     saveList();
     draw(data, base.tabs, support);
@@ -1748,6 +1755,7 @@ async function showTaskList(refresh) {
 
 // ---- task -----------------------------------------------------------------
 async function showTask(issue, force) {
+  const view = currentView();
   const input = h("input", { type: "text", id: "task-id", value: issue || "", "aria-label": "Issue ID or task URL", placeholder: "Issue ID or task URL", size: "34" });
   const open = () => {
     const id = parseIds(input.value)[0] || input.value.trim();
@@ -1760,7 +1768,7 @@ async function showTask(issue, force) {
     await showTaskList(force);
     return;
   }
-  put(view, toolbar, h("p", { class: "note" }, `Loading #${issue}…`));
+  put(view, toolbar, loader(`Loading #${issue}…`));
   let task;
   try {
     task = await api(`/api/task/${encodeURIComponent(issue)}`);
@@ -1818,27 +1826,55 @@ async function showTask(issue, force) {
     plainText(c.description) ? richText(c.description) : h("p", { class: "note" }, "(no text)"),
     c.author && c.author === task.creator ? "task creator" : null, plainText(c.description), c.photo));
   const commits = task.commits || [];
-  // Commits sit between the comments, by time (Timeline's `dd.mm.yyyy HH:MM`); on a tie the comment comes first.
+  const changes = task.changes || [];
+  // Commits and field changes sit between the comments, by time (Timeline's `dd.mm.yyyy HH:MM`); on a tie the
+  // comment comes first, then Timeline's own order (event id).
   const stamp = (text) => { const m = /^(\d+)\.(\d+)\.(\d+)\s+(\d+):(\d+)/.exec(text || ""); return m ? Date.UTC(+m[3], +m[2] - 1, +m[1], +m[4], +m[5]) : 0; };
   const conversation = [...comments.map((el, i) => ({ el, at: stamp(task.comments[i].created_at), order: 0 })),
-    ...commits.map((c) => ({ el: commitEntry(c, photos.get(c.author)), at: stamp(c.created_at), order: 1 }))]
-    .sort((x, y) => x.at - y.at || x.order - y.order).map((x) => x.el);
+    ...commits.map((c) => ({ el: commitEntry(c, photos.get(c.author)), at: stamp(c.created_at), order: 1, id: c.id })),
+    ...changes.map((c) => ({ el: changeEntry(c, c.photo || photos.get(c.author)), at: stamp(c.created_at), order: 1, id: c.id }))]
+    .sort((x, y) => x.at - y.at || x.order - y.order || (x.id || 0) - (y.id || 0)).map((x) => x.el);
   const listed = [...cache.projectTasks.values()].flatMap((d) => d.groups.flatMap((g) => g.tasks))
     .find((t) => String(t.issue_number) === String(task.issue_id));
   const flow = h("section", { class: "wf", "aria-label": "Workflow" }, h("p", { class: "note" }, "Loading the workflow…"));
+  // The workflow folds away (hidden by default, remembered per browser) and loads only once shown: without
+  // a workflow the desk asks Timeline for a suggested first step. Folded, the header shows its status badge.
+  const flowIssue = String(task.issue_id);
+  const flowBadge = h("span", { class: "fold-badge" });
+  const drawBadge = () => {
+    const w = cache.workflows && cache.workflows.get(flowIssue);
+    put(flowBadge, h("span", { class: `pill ${w ? w.status.code : "none"}` }, w ? w.status.label : "Not started"));
+  };
+  const fold = foldBox("task.workflow", "Workflow", flowBadge, flow);
+  let flowLoaded = false;
+  const showFlow = () => {
+    if (!fold.open || flowLoaded) return;
+    flowLoaded = true;
+    loadWorkflow(flow, flowIssue, (planned && planned.code) || (listed && listed.code) || null);
+  };
+  fold.addEventListener("toggle", () => { if (fold.open) showFlow(); else drawBadge(); });
+  getWorkflows().then(() => { if (fold.isConnected) drawBadge(); });
   put(view,
     head,
     guardBox(task.issue_id, task.title),
-    flow,
+    fold,
+    foldBox("task.commits", "Commits", h("span", { class: "pill" }, commits.length),
+      h("div", { class: "fold-body" }, commits.length ? h("ul", { class: "commit-list" }, commits.map(commitRow))
+        : h("p", { class: "note" }, "No commits linked to this task."))),
     h("h3", { class: "task-section" }, "Description"),
     h("ol", { class: "comments" }, post(task.creator, task.created_date ? niceDate(task.created_date, false) : "",
       description ? richText(task.description) : h("p", { class: "note" }, "No description."), "task creator", description, photos.get(task.creator))),
     h("h3", { class: "task-section" }, `Conversation (${task.comments.length})`),
-    comments.length || commits.length ? h("ol", { class: "comments" }, conversation) : h("p", { class: "note" }, "No comments yet."),
-    h("h3", { class: "task-section" }, `Commits (${commits.length})`),
-    commits.length ? h("ul", { class: "commit-list" }, commits.map(commitRow)) : h("p", { class: "note" }, "No commits linked to this task."));
+    conversation.length ? h("ol", { class: "comments" }, conversation) : h("p", { class: "note" }, "No comments yet."));
   trackGuard();
-  await loadWorkflow(flow, String(task.issue_id), (planned && planned.code) || (listed && listed.code) || null);
+  showFlow();
+}
+
+// A box on the Task page that folds away: hidden by default, Show / Hide remembered per browser under `pref`.
+function foldBox(pref, title, badge, body) {
+  const box = h("details", { class: "wf-fold", open: loadPref(pref, false) }, h("summary", {}, title, badge), body);
+  box.addEventListener("toggle", () => savePref(pref, box.open));
+  return box;
 }
 
 function commitEntry(c, photo) {
@@ -1850,6 +1886,17 @@ function commitEntry(c, photo) {
     h("div", { class: "commit-body" },
       h("div", { class: "commit-title" }, "Commit Added", safe && code ? h("a", { href: c.url, target: "_blank", rel: "noopener noreferrer", title: "Open commit" }, code) : code),
       h("p", {}, plainText(c.message) || "(no message)"),
+      h("small", {}, [c.created_at, c.author && `by ${c.author}`].filter(Boolean).join(" "))));
+}
+
+// A field change (status, group, tab, deadline, …) between the comments, the way Timeline shows it:
+// "Changed Group", the old and new value, when and by whom.
+function changeEntry(c, photo) {
+  return h("li", { class: "post commit-entry change-entry" },
+    avatar(c.author, photo),
+    h("div", { class: "commit-body" },
+      h("div", { class: "commit-title" }, `Changed ${c.field}`),
+      changePills({ kind: c.kind, field_name: c.field, old_value: c.old, new_value: c.new }, false),
       h("small", {}, [c.created_at, c.author && `by ${c.author}`].filter(Boolean).join(" "))));
 }
 
@@ -2302,6 +2349,7 @@ const FLOW_GROUPS = [
 let flowListTimer = null;
 
 async function showWorkflows(arg) {
+  const view = currentView();
   clearTimeout(flowListTimer);
   loading("Loading workflows…");
   let { workflows } = await api("/api/workflows");
@@ -2391,7 +2439,7 @@ async function showWorkflows(arg) {
     } catch { /* next time */ }
     flowListTimer = setTimeout(refreshList, 15000);
   };
-  flowListTimer = setTimeout(refreshList, 15000);
+  if (list.isConnected) flowListTimer = setTimeout(refreshList, 15000);
 }
 
 // ---- jira board (cards are stored in SQLite; you add them from your assigned tasks) ----
@@ -2400,6 +2448,7 @@ async function postJson(path, body) {
 }
 
 async function showJira() {
+  const view = currentView();
   loading("Loading the board…");
   const [data] = await Promise.all([api("/api/jira/board"), loadWatched()]);  // watched: the star in the task panel
   jiraColumns = data.statuses;
@@ -2410,8 +2459,13 @@ async function showJira() {
   let focus = typeof boardPrefs.focus === "string" && data.statuses.includes(boardPrefs.focus) ? boardPrefs.focus : "";  // a column picked on the status bar
   const saveBoard = () => savePref("board", { query, kind, focus });
   let selected = "";      // the card shown in the detail panel
-  const recent = [];      // moves made on this page, newest first: {at, card, from, to}
+  const recent = [];      // moves made on this page, newest first: {at, card, from, to, fromPr, fromBefore}
   let dragging = null;
+  let grab = { x: 0, y: 0 };  // where on the dragged card the pointer took hold, so the card can land from where it was let go
+  let lift = { issue: "", height: 0 };  // the dragged card, for the box that opens where it would land
+  let slot = null, leaving = null;  // that box ({el, list, before, rest}) and the timer that closes it after a dragleave
+  const MOTION = { slot: 340, move: 520, land: 620, easing: "cubic-bezier(0.22, 0.61, 0.36, 1)" };  // ms
+  const still = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
   const error = h("p", { class: "error", role: "alert", hidden: true });
   const fail = (e) => { error.textContent = e.message; error.hidden = false; };
   const board = h("div", { class: "jira-board", style: `--cols:${data.statuses.length}; grid-template-columns:${
@@ -2501,14 +2555,21 @@ async function showJira() {
     draggable: "true",
     ondragstart: (e) => {
       dragging = c;
+      const r = e.currentTarget.getBoundingClientRect();
+      grab = { x: e.clientX - r.left, y: e.clientY - r.top };
       e.dataTransfer.effectAllowed = "move";
       e.dataTransfer.setData("text/plain", c.issue_number);  // Firefox needs data to start a drag
-      e.currentTarget.classList.add("dragging");
+      const el = e.currentTarget;
+      el.classList.add("dragging");
+      lift = { issue: String(c.issue_number), height: r.height };
+      // The skeleton only after the browser has taken its picture of the card for the drag image.
+      setTimeout(() => { if (dragging === c) el.classList.add("skeleton"); });
     },
     ondragend: (e) => {
       dragging = null;
-      e.currentTarget.classList.remove("dragging");
+      e.currentTarget.classList.remove("dragging", "skeleton");
       for (const el of view.querySelectorAll(".drop")) el.classList.remove("drop");
+      closeSlot();
     },
   },
     h("div", { class: "head" },
@@ -2521,8 +2582,9 @@ async function showJira() {
   const visible = (c) => (!query || `${c.issue_number} ${c.title}`.toLowerCase().includes(query))
     && (kind === "all" || (kind === "support") === !!c.support);
   const prStatuses = data.pr_statuses || [];
-  // Dropping on a column (or on one of the two halves of a PR column: pr = false / true).
-  const dropOn = async (status, pr) => {
+  // Dropping on a column (or on one of the two halves of a PR column: pr = false / true), in front of the
+  // card `before` (its issue number) or at the bottom (null). `letGo` is where the card was let go (a rect).
+  const dropOn = async (status, pr, before, letGo) => {
     const moved = dragging;
     if (!moved) return;
     if (moved.task) {  // from the task list: put it on the board
@@ -2530,19 +2592,72 @@ async function showJira() {
       try {
         const { cards: added } = await postJson("/api/jira/cards", { issues: [moved.task.issue_number], status });
         cards.push(...added);
-        if (pr) await moveCard(added[0], status, false, true);
+        if (pr || before) await moveCard(added[0], status, false, pr, before);
         else draw();
       } catch (err) {
         fail(err);
       }
       return;
     }
-    moveCard(moved, status, true, pr);
+    moveCard(moved, status, true, pr, before, letGo);
   };
+  // The pointer decides where a dropped card goes: in front of the first card whose middle is below it, else at
+  // the bottom. A split column's free space counts as its upper list. The dragged card itself is skipped.
+  const listOf = (target) => (target.classList.contains("split") ? target.querySelector(".jira-main") : target);
+  const dropPoint = (target, y) => {
+    const list = listOf(target);
+    const all = [...list.querySelectorAll(":scope > .jira-card")];
+    const others = all.filter((el) => !el.classList.contains("dragging"));
+    const before = others.find((el) => { const r = el.getBoundingClientRect(); return y < r.top + r.height / 2; }) || null;
+    const own = all.findIndex((el) => el.classList.contains("dragging"));
+    return { others, before, stays: own >= 0 && (all[own + 1] || null) === before };  // stays: dropped where it is
+  };
+  // Where the drop would land, a box the size of the dragged card opens (it grows in, and shrinks away when the
+  // pointer moves on); the card's own place keeps its skeleton until the drop. The box takes no pointer events,
+  // so the list under it stays the drop target. A box that opens where an empty PR pane shows its note starts at
+  // the note's height (`rest`) and ends there again, so nothing jumps.
+  const openSlot = (list, before) => {
+    clearTimeout(leaving);
+    if (slot && slot.list === list && slot.before === before) return;
+    closeSlot();
+    const note = list.querySelector(":scope > .jira-empty");
+    const rest = note ? { height: `${note.offsetHeight}px`, marginBottom: "0px", opacity: 1 } : { height: "0px", marginBottom: "-8px", opacity: 0 };
+    const el = h("div", { class: "jira-slot", "aria-hidden": "true" }, `#${lift.issue}`);
+    list.insertBefore(el, before);
+    el.animate([rest, { height: `${lift.height}px`, marginBottom: "10px", opacity: 1 }],
+      { duration: still() ? 0 : MOTION.slot, easing: MOTION.easing, fill: "forwards" });
+    slot = { el, list, before, rest };
+  };
+  function closeSlot() {
+    clearTimeout(leaving);
+    if (!slot) return;
+    const { el, rest } = slot;
+    slot = null;
+    const now = getComputedStyle(el);
+    el.animate([{ height: now.height, marginBottom: now.marginBottom, opacity: now.opacity }, rest],
+      { duration: still() ? 0 : MOTION.slot, easing: MOTION.easing, fill: "forwards" }).onfinish = () => el.remove();
+  }
   const dropTarget = (status, pr) => ({
-    ondragover: (e) => { if (dragging) { e.preventDefault(); e.stopPropagation(); e.dataTransfer.dropEffect = "move"; e.currentTarget.classList.add("drop"); } },
-    ondragleave: (e) => { if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.classList.remove("drop"); },
-    ondrop: (e) => { e.preventDefault(); e.stopPropagation(); dropOn(status, pr); },
+    ondragover: (e) => {
+      if (!dragging) return;
+      e.preventDefault(); e.stopPropagation(); e.dataTransfer.dropEffect = "move";
+      e.currentTarget.classList.add("drop");
+      const { before, stays } = dropPoint(e.currentTarget, e.clientY);
+      if (stays) closeSlot();  // its skeleton already shows the spot
+      else openSlot(listOf(e.currentTarget), before);
+    },
+    ondragleave: (e) => {
+      if (e.currentTarget.contains(e.relatedTarget)) return;
+      e.currentTarget.classList.remove("drop");
+      clearTimeout(leaving);
+      leaving = setTimeout(closeSlot, 80);  // the next target's dragover keeps the box if it is the same spot
+    },
+    ondrop: (e) => {
+      e.preventDefault(); e.stopPropagation();
+      const { before } = dropPoint(e.currentTarget, e.clientY);
+      closeSlot();  // still full size now: the redraw puts the card where the box was
+      dropOn(status, pr, before ? before.dataset.issue : null, { left: e.clientX - grab.x, top: e.clientY - grab.y });
+    },
   });
   const column = (status) => {
     const items = cards.filter((c) => c.status === status && visible(c));
@@ -2577,29 +2692,75 @@ async function showJira() {
     }
   }
 
-  // Moves a card at once and undoes it if the server refuses (drag and drop and the detail panel both come here).
-  async function moveCard(c, status, log = true, pr = false) {
+  // Smooth moves: remember where every card is, redraw, then let each card glide from its old place to its new
+  // one (the dropped card from where it was let go: `landing` = {issue, rect}).
+  const cardRects = () => new Map([...board.querySelectorAll(".jira-card")].map((el) => [el.dataset.issue, el.getBoundingClientRect()]));
+  function glide(first, landing) {
+    if (still()) return;
+    for (const el of board.querySelectorAll(".jira-card")) {
+      const lands = landing && landing.issue === el.dataset.issue;
+      const was = lands ? landing.rect : first.get(el.dataset.issue);
+      if (!was) continue;
+      const now = el.getBoundingClientRect();
+      const dx = was.left - now.left, dy = was.top - now.top;
+      if (Math.abs(dx) < 1 && Math.abs(dy) < 1) continue;
+      el.animate(lands
+        ? [{ transform: `translate(${dx}px, ${dy}px) scale(1.04)`, boxShadow: "0 10px 24px rgb(0 0 0 / 0.35)" }, { transform: "none" }]
+        : [{ transform: `translate(${dx}px, ${dy}px)` }, { transform: "none" }],
+      { duration: lands ? MOTION.land : MOTION.move, easing: MOTION.easing });
+    }
+  }
+
+  // Moves a card at once and undoes it if the server refuses (drag and drop, the detail panel and Undo come here).
+  // `before` places it: in front of that card (issue number) or at the bottom (null); left out (undefined), it
+  // keeps its place in its own column and goes to the bottom of another. Columns show `cards` in list order, so
+  // the card is moved in the list the same way the server orders the column. `letGo` (a drop) is where the card
+  // was let go, so it glides into its slot from there.
+  async function moveCard(c, status, log = true, pr = false, before, letGo) {
     closeJiraMenu();
     if (!c) return;
     const sameColumn = c.status === status;
-    if (sameColumn && (!prStatuses.includes(status) || !!c.pr_created === pr)) return;
-    const before = c.status, beforePr = !!c.pr_created;
+    const flag = prStatuses.includes(status) && pr;
+    const at = cards.indexOf(c);
+    const order = cards.filter((x) => x !== c);
+    if (before === undefined && sameColumn) order.splice(at, 0, c);
+    else {
+      const i = before == null ? -1 : order.findIndex((x) => String(x.issue_number) === String(before) && x.status === status);
+      order.splice(i < 0 ? order.length : i, 0, c);
+    }
+    const landing = letGo && { issue: String(c.issue_number), rect: letGo };
+    const inColumn = (list) => list.filter((x) => x.status === status);  // the list mixes columns; only this one's order counts
+    const current = inColumn(cards);
+    if (sameColumn && !!c.pr_created === flag && inColumn(order).every((x, i) => x === current[i])) {
+      glide(new Map(), landing);  // dropped where it was: it settles back
+      return;
+    }
+    const from = c.status, fromPr = !!c.pr_created;
+    const next = cards.slice(at + 1).find((x) => x.status === from);  // where Undo puts it back
     c.status = status;
-    c.pr_created = prStatuses.includes(status) && pr;
+    c.pr_created = flag;
+    cards.splice(0, cards.length, ...order);
     error.hidden = true;
     if (log && !sameColumn) {
-      recent.unshift({ at: new Date(), card: c, from: before, to: status });
+      recent.unshift({ at: new Date(), card: c, from, to: status, fromPr, fromBefore: next ? String(next.issue_number) : null });
       recent.length = Math.min(recent.length, 5);
     }
+    const first = cardRects();
     draw();
+    glide(first, landing);
     try {
-      await postJson(`/api/jira/cards/${c.issue_number}/move`, { status, pr_created: c.pr_created });
+      await postJson(`/api/jira/cards/${c.issue_number}/move`,
+        { status, pr_created: c.pr_created, ...(before === undefined ? {} : { before }) });
     } catch (err) {
-      c.status = before;
-      c.pr_created = beforePr;
+      c.status = from;
+      c.pr_created = fromPr;
+      cards.splice(cards.indexOf(c), 1);
+      cards.splice(Math.min(at, cards.length), 0, c);
       if (log && !sameColumn) recent.shift();
       fail(err);
+      const shown = cardRects();
       draw();
+      glide(shown);
     }
   }
 
@@ -2720,8 +2881,9 @@ async function showJira() {
       ...o.comments.map((x) => ({ at: stamp(x.created_at), order: 0, el: post(x.author, x.created_at,
         plainText(x.description) ? richText(x.description) : h("p", { class: "note" }, "(no text)"),
         x.author && x.author === o.creator ? "task creator" : null, plainText(x.description), x.photo) })),
-      ...o.commits.map((x) => ({ at: stamp(x.created_at), order: 1, el: commitEntry(x, photos.get(x.author)) })),
-    ].sort((x, y) => x.at - y.at || x.order - y.order).map((x) => x.el);
+      ...o.commits.map((x) => ({ at: stamp(x.created_at), order: 1, id: x.id, el: commitEntry(x, photos.get(x.author)) })),
+      ...(o.changes || []).map((x) => ({ at: stamp(x.created_at), order: 1, id: x.id, el: changeEntry(x, x.photo || photos.get(x.author)) })),
+    ].sort((x, y) => x.at - y.at || x.order - y.order || (x.id || 0) - (y.id || 0)).map((x) => x.el);
     return h("div", {},
       h("h3", { class: "task-section" }, "Description"),
       h("ol", { class: "comments" }, post(o.creator, o.created ? niceDate(o.created, false) : "",
@@ -2742,7 +2904,7 @@ async function showJira() {
 
   function pullRequestsTab(c) {
     return h("div", {}, guardBox(c.issue_number, c.title),
-      h("p", { class: "note jd-nobox" }, "No PR check for this task. The check covers only tasks of the duell-admin and duell-pos projects that the Release page tracks."));
+      h("p", { class: "note jd-nobox" }, "No PR check for this task: it is still in development without an open PR, live without an open PR, or not one of your duell-admin or duell-pos tasks (planner, watchlist, workflows)."));
   }
 
   const PANEL_TABS = [
@@ -2827,13 +2989,16 @@ async function showJira() {
         h("span", { class: "t" }, time(r.at)),
         h("span", { class: "x" }, h("b", {}, `#${r.card.issue_number}`), ` ${r.from} → ${r.to}`),
         i === 0 && r.card.status === r.to
-          ? h("button", { type: "button", class: "btn ghost small", onclick: () => { recent.shift(); moveCard(r.card, r.from, false); } }, "Undo")
+          ? h("button", { type: "button", class: "btn ghost small", onclick: () => { recent.shift(); moveCard(r.card, r.from, false, r.fromPr, r.fromBefore); } }, "Undo")
           : null))
       : h("p", { class: "note" }, "Nothing moved on this page yet."));
   }
   function draw() {
     jiraStatuses = new Map(cards.map((x) => [String(x.issue_number), x.status]));  // the shared Jira cell reads this
-    put(board, data.statuses.map(column)); drawFlow(); drawDetail(); drawFooter();
+    const scrolled = [...board.children].map((col) => col.scrollTop);  // new columns would start at the top
+    put(board, data.statuses.map(column));
+    [...board.children].forEach((col, i) => { col.scrollTop = scrolled[i] || 0; });
+    drawFlow(); drawDetail(); drawFooter();
   }
 
   const footer = h("div", { class: "jira-footer" },
@@ -3163,7 +3328,7 @@ function renderCoverage(report, results) {
   // The page itself does not scroll: the two boxes fill what is left of the window and each scrolls on its own.
   const fit = () => {
     if (!layout.isConnected) { window.removeEventListener("resize", fit); return; }
-    layout.style.height = window.matchMedia("(max-width: 1000px)").matches ? "" : `${Math.max(320, window.innerHeight - layout.getBoundingClientRect().top - (parseFloat(getComputedStyle(view).paddingBottom) || 0))}px`;
+    layout.style.height = window.matchMedia("(max-width: 1000px)").matches ? "" : `${Math.max(320, window.innerHeight - layout.getBoundingClientRect().top - (parseFloat(getComputedStyle(main).paddingBottom) || 0))}px`;
   };
   if (coverageView.fit) window.removeEventListener("resize", coverageView.fit);
   coverageView.fit = fit;
@@ -3172,18 +3337,19 @@ function renderCoverage(report, results) {
 }
 
 // The popup behind Check again: every step the rebuild goes through, with how long each took.
-function coverageProgress() {
+function coverageProgress(title = "Checking release coverage",
+  text = "Reading git in both repositories and asking Timeline. Nothing is changed or pushed; closing this window does not stop the check.") {
   const steps = h("ol", { class: "cov-steps" });
   const total = h("span", { class: "note" });
   const problem = h("p", { class: "tl-modal-problem", role: "alert", hidden: true });
   const close = h("button", { type: "button", class: "btn ghost" }, "Hide, keep running");
-  const dialog = h("dialog", { class: "tl-dialog tl-modal cov-progress", "aria-label": "Checking release coverage" });
+  const dialog = h("dialog", { class: "tl-dialog tl-modal cov-progress", "aria-label": title });
   const started = Date.now();
   const stop = () => dialog.close();
   close.addEventListener("click", stop);
   dialog.append(h("div", { class: "cov-progress-body" },
-    h("header", {}, h("h2", {}, "Checking release coverage"), h("button", { type: "button", class: "tl-dialog-x", "aria-label": "Close", onclick: stop }, "×")),
-    h("p", { class: "tl-modal-text" }, "Reading git in both repositories and asking Timeline. Nothing is changed or pushed; closing this window does not stop the check."),
+    h("header", {}, h("h2", {}, title), h("button", { type: "button", class: "tl-dialog-x", "aria-label": "Close", onclick: stop }, "×")),
+    h("p", { class: "tl-modal-text" }, text),
     steps, problem,
     h("footer", {}, total, close)));
   dialog.addEventListener("close", () => { clearInterval(tick); dialog.remove(); });
@@ -3218,10 +3384,9 @@ function coverageProgress() {
 async function checkCoverage(results, stamp, button, force) {
   button.disabled = true;
   openPrs.loaded = false;
-  let started = 0;
   let progress = null;
   try {
-    let { report } = await api("/api/coverage");
+    let { report, step, log } = await api("/api/coverage");
     if (report) {
       renderCoverage(report, results);
       setStamp(stamp, report.generated_at, utc);
@@ -3229,10 +3394,11 @@ async function checkCoverage(results, stamp, button, force) {
     refreshOpenPrs();
     const stale = !report || Date.now() - new Date(utc(report.generated_at)).getTime() > COVERAGE_STALE_MS;
     if (force || stale) {
-      started = Date.now();
       stamp.textContent = "";
-      if (force) progress = coverageProgress();
-      if (!report) put(results, h("p", { class: "note" }, "Reading git in both repositories…"));
+      // Every rebuild shows its steps, also the one the page starts by itself (no report yet, or an old one).
+      progress = coverageProgress();
+      if (step) progress.update(log);  // a rebuild already running (the startup check): its steps so far
+      if (!report) put(results, loader("Reading git in both repositories…"));
       const poll = setInterval(async () => {
         try {
           const { log } = await api("/api/coverage");
@@ -3252,6 +3418,7 @@ async function checkCoverage(results, stamp, button, force) {
   } catch (error) {
     if (progress) progress.fail((await api("/api/coverage").catch(() => ({}))).log, error.message);
     stamp.textContent = "";
+    for (const old of results.querySelectorAll(".page-loading")) old.remove();
     results.prepend(h("p", { class: "error", role: "alert" }, error.message));
   } finally {
     button.disabled = false;
@@ -3259,6 +3426,7 @@ async function checkCoverage(results, stamp, button, force) {
 }
 
 async function showCoverage(force) {
+  const view = currentView();
   // The Jira board's columns and the column each ticket is in; without the board the Jira control is left out.
   const jira = await api("/api/jira/board").catch(() => null);
   jiraStatuses = new Map(jira ? jira.cards.map((c) => [String(c.issue_number), c.status]) : []);
@@ -3273,6 +3441,618 @@ async function showCoverage(force) {
     h("div", { class: "cov-page-head" }, check, stamp, coverageView.info, coverageView.tiles),
     results));
   await checkCoverage(results, stamp, check, Boolean(force));
+}
+
+// ---- releases: the GitHub release notes, and where my tickets stand by them ----------------------------
+// Built by release_notes.py from the GitHub releases of both repos (QA pre-releases and production releases)
+// and Timeline. Read only: it only shows. Three tabs: Mismatches (where the notes and Timeline disagree),
+// Release notes and My tickets, each a list on the left and the picked item on the right.
+const RELEASES_STALE_MS = 30 * 60 * 1000;
+const NOTE_STATE = {
+  dropped: ["Dropped", "overdue", "Listed in a QA release, missing from a newer QA release and in no production release since: neither on QA nor on production."],
+  on_qa: ["On QA", "soon", "Listed in the newest QA release, not on production yet."],
+  released: ["Released", "ok", "Listed in a production release, and in no QA release after it."],
+  none: ["No note", "", "No release note of the period lists it."],
+};
+const NOTE_FLAG = { missing: ["Mismatch", "overdue"], warn: ["Check", "soon"], info: ["Long on QA", ""] };
+const NOTE_GROUPS = [
+  ["attention", "Mismatch with Timeline", "The release notes and Timeline disagree."],
+  ["dropped", "Dropped", NOTE_STATE.dropped[2]],
+  ["on_qa", "On QA", NOTE_STATE.on_qa[2]],
+  ["released", "Released", NOTE_STATE.released[2]],
+  ["none", "In no release note", "Not listed in any release note of the period: normal for a ticket in development."],
+];
+// The Mismatches tab groups a ticket by its worst flag.
+const MISMATCH_GROUPS = [
+  ["missing", "Mismatch", "The release notes and Timeline clearly disagree, or the ticket is neither on QA nor on production."],
+  ["warn", "Check", "Probably a stage nobody updated, or a ticket that is meant to come back: worth a look."],
+  ["info", "Long on QA, not on production yet", "On QA through 3 QA releases or for 14 days or more, without a production release."],
+];
+const KIND_LABEL = { qa: "QA", prod: "Production" };
+const RELEASE_REPOS = ["", "duell-admin", "duell-pos"];
+const RELEASE_MODES = ["mismatches", "releases", "tickets", "ignored"];
+const releasesView = (() => {
+  const saved = loadPref("releases.view", {}) || {};
+  return {
+    mode: RELEASE_MODES.includes(saved.mode) ? saved.mode : "mismatches",
+    repo: RELEASE_REPOS.includes(saved.repo) ? saved.repo : "",
+    kind: ["", "qa", "prod"].includes(saved.kind) ? saved.kind : "",
+    mine: saved.mine === true,
+    query: "", selected: "", ticket: "", flagged: "", ignoredSel: "", collapsed: { none: true }, ignored: new Map(),
+  };
+})();
+const worstFlag = (t) => ["missing", "warn", "info"].find((l) => (t.flags || []).some((f) => f.level === l)) || null;
+// A ticket's Timeline page: its own URL when it is one of yours, else the report's one-board template (ticket_url).
+const releaseTicketUrl = (issue, t) => (t && t.url) || timelineUrls.get(String(issue))
+  || (releasesView.ticketUrl && /^\d+$/.test(String(issue)) ? releasesView.ticketUrl.replace("{issue}", String(issue)) : null);
+const releaseKey = (r) => `${r.repo}|${r.tag}`;
+const noteAttention = (t) => Boolean(t && (t.flags || []).some((f) => f.level !== "info"));
+const dayMonth = (iso) => {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? "" : d.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
+};
+function saveReleasesView() {
+  savePref("releases.view", { mode: releasesView.mode, repo: releasesView.repo, kind: releasesView.kind, mine: releasesView.mine });
+}
+
+// Timeline's stage and the notes' state as coloured pills, so the two sides of a mismatch stand out.
+const STAGE_TONE = { "before qa": "dev", "in qa": "qa", "qa blocked": "blocked", "qa approved": "approved", live: "live" };
+function stagePill(status) {
+  const stage = status && status.release_state;
+  return h("span", { class: `rel-pill st-${STAGE_TONE[stage] || "unknown"}`, title: "Where the task is in Timeline" },
+    status ? COVERAGE_STAGE[stage] || stage || "Unknown" : "Not read");
+}
+
+function notePill(state) {
+  const [label, , hint] = NOTE_STATE[state] || [state, "", ""];
+  return h("span", { class: `rel-pill ns-${state}`, title: hint }, label);
+}
+
+function stageChip(status) {
+  if (!status) return null;
+  return h("span", { class: "cov-status", title: "Where the task is in Timeline" }, h("span", { class: "note" }, "Timeline"), stagePill(status));
+}
+
+// A mismatch outranks the notes' own state; "long on QA" alone does not.
+function noteBadge(t) {
+  const worst = ["missing", "warn"].find((l) => (t.flags || []).some((f) => f.level === l));
+  if (worst) return h("span", { class: `badge ${NOTE_FLAG[worst][1]}`, title: t.flags.map((f) => f.text).join(" ") }, NOTE_FLAG[worst][0]);
+  return noteStateBadge(t.state);
+}
+
+function noteStateBadge(state) {
+  const [label, tone, hint] = NOTE_STATE[state] || [state, "", ""];
+  return h("span", { class: `badge ${tone}`, title: hint }, label);
+}
+
+function noteFlags(flags) {
+  return flags && flags.length ? h("ul", { class: "cov-flags" }, flags.map((f) =>
+    h("li", { class: `cov-flag ${f.level}` }, h("span", { class: `badge ${NOTE_FLAG[f.level][1]}` }, NOTE_FLAG[f.level][0]), " ", f.text))) : null;
+}
+
+// QA or Production as a small amber or green pill, next to a release's date now that the tag is set small.
+const kindPill = (kind) => h("span", { class: `rel-kind-pill ${kind}` }, KIND_LABEL[kind]);
+
+// A release as a small button: ✓ it lists the ticket, ✗ it skipped it. The date leads, the tag (only a sequence number)
+// follows small. A click opens that release's note.
+function releaseChip(ref, openRelease, listed = true) {
+  const chip = h("button", { type: "button", class: `rel-chip ${ref.kind}${listed ? "" : " skipped"}`,
+    title: `${KIND_LABEL[ref.kind]} release ${ref.tag} of ${dayMonth(ref.published_at)} ${listed ? "lists" : "does not list"} it. Click to read the note.` },
+  h("span", { class: "rel-chip-mark", "aria-hidden": "true" }, listed ? "✓" : "✗"),
+  h("strong", {}, dayMonth(ref.published_at)), kindPill(ref.kind), h("small", {}, ref.tag));
+  chip.addEventListener("click", () => openRelease(releaseKey(ref)));
+  return chip;
+}
+
+// QA releases in a row that skipped the ticket become one chip, so a ticket that was off QA for months (#4542) does not
+// list every weekly QA release; a click opens the first of them.
+function qaChips(qa, openRelease) {
+  const out = [];
+  for (let i = 0; i < qa.length; i++) {
+    let j = i;
+    while (!qa[i].listed && j + 1 < qa.length && !qa[j + 1].listed) j++;
+    if (j === i) { out.push(releaseChip(qa[i], openRelease, qa[i].listed)); continue; }
+    const [first, last] = [qa[i], qa[j]];
+    const chip = h("button", { type: "button", class: "rel-chip qa skipped run",
+      title: `${j - i + 1} QA releases in a row did not list it: ${first.tag} to ${last.tag}. Click to read the first one.` },
+    h("span", { class: "rel-chip-mark", "aria-hidden": "true" }, "✗"),
+    h("strong", {}, h("span", {}, dayMonth(first.published_at)), " – ", h("span", {}, dayMonth(last.published_at))), kindPill("qa"), h("small", {}, `${j - i + 1} releases without it`));
+    chip.addEventListener("click", () => openRelease(releaseKey(first)));
+    out.push(chip);
+    i = j;
+  }
+  return out;
+}
+
+// One repository of a ticket: its QA releases (amber) and production releases (green) in two sections, oldest first.
+// A QA release that skipped it while it was on QA is marked ✗.
+function releaseTicketRepo(name, row, openRelease) {
+  const qa = row.trail.filter((r) => r.kind === "qa");
+  const prod = row.trail.filter((r) => r.kind === "prod");
+  const newest = row.trail.filter((r) => r.listed).slice(-1)[0];
+  return h("div", { class: "cov-repo rel-repo" },
+    h("div", { class: "cov-repo-head" }, h("h4", {}, name), noteStateBadge(row.state)),
+    h("div", { class: "rel-stages" },
+      h("section", { class: "rel-stage qa" },
+        h("h5", {}, "QA releases", h("span", { class: "count" }, qa.filter((r) => r.listed).length)),
+        qa.length ? h("div", { class: "rel-trail" }, qaChips(qa, openRelease))
+          : h("p", { class: "rel-stage-note" }, "No QA release lists it: it went straight to production.")),
+      h("section", { class: "rel-stage prod" },
+        h("h5", {}, "Production releases", h("span", { class: "count" }, prod.length)),
+        prod.length ? h("div", { class: "rel-trail" }, prod.map((ref) => releaseChip(ref, openRelease, true)))
+          : h("p", { class: "rel-stage-note" }, "No production release lists it yet."))),
+    row.text || row.title ? h("div", { class: "rel-said" },
+      h("p", { class: "note" }, `As the note of ${newest ? newest.tag : "its newest release"} puts it: `, h("strong", {}, row.title)),
+      row.text ? markdown(row.text, { github: true }) : null) : null);
+}
+
+// A quiet ⋯ button with a small menu of rarely needed actions: items are [label, hint, run]. One menu is open at a time;
+// a click elsewhere, Esc, scrolling, resizing or leaving the page closes it.
+let moreMenu = null;
+function closeMoreMenu() {
+  if (!moreMenu) return;
+  moreMenu.menu.remove();
+  moreMenu.anchor.removeAttribute("aria-expanded");
+  moreMenu = null;
+}
+document.addEventListener("click", (e) => { if (moreMenu && !moreMenu.menu.contains(e.target)) closeMoreMenu(); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeMoreMenu(); });
+document.addEventListener("scroll", (e) => { if (moreMenu && !moreMenu.menu.contains(e.target)) closeMoreMenu(); }, true);
+window.addEventListener("resize", closeMoreMenu);
+window.addEventListener("hashchange", closeMoreMenu);
+
+function moreButton(label, items) {
+  const button = h("button", { type: "button", class: "more-btn", title: label, "aria-label": label, "aria-haspopup": "menu" }, "⋯");
+  button.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const open = moreMenu && moreMenu.anchor === button;
+    closeMoreMenu();
+    if (open) return;
+    const menu = h("div", { class: "more-menu", role: "menu" }, items.map(([text, hint, run]) =>
+      h("button", { type: "button", role: "menuitem", onclick: () => { closeMoreMenu(); run(); } }, text, hint ? h("small", {}, hint) : null)));
+    document.body.append(menu);
+    button.setAttribute("aria-expanded", "true");
+    moreMenu = { menu, anchor: button };
+    const box = button.getBoundingClientRect();
+    menu.style.left = `${Math.max(8, Math.min(box.right - menu.offsetWidth, window.innerWidth - menu.offsetWidth - 8))}px`;
+    menu.style.top = `${box.bottom + menu.offsetHeight + 8 > window.innerHeight ? Math.max(8, box.top - menu.offsetHeight - 4) : box.bottom + 4}px`;
+    menu.querySelector("button").focus();
+  });
+  return button;
+}
+
+// A ticket on the ignore list says so, with why and since when, and can be brought back from here.
+function releaseIgnoreBar(t, actions) {
+  const ig = t.ignored;
+  if (!ig) return null;
+  return h("div", { class: "rel-ignored-bar" },
+    h("p", {}, h("strong", {}, "Ignored"), ` since ${dayMonth(ig.ignored_at)}`, ig.note ? [": ", h("q", {}, ig.note)] : null,
+      t.absent ? h("span", { class: "note" }, " Not among the tickets the last check compared: no longer subscribed, or closed in Timeline.") : null),
+    actions.unignore ? h("button", { type: "button", class: "btn ghost small", onclick: () => actions.unignore(t) }, "Stop ignoring") : null);
+}
+
+function releaseTicket(t, openRelease, actions = {}) {
+  const repos = Object.entries(t.repos || {});
+  return h("section", { class: `card cov-card rel-ticket${noteAttention(t) && !t.ignored ? " flagged" : ""}${t.ignored ? " ignored" : ""}` },
+    h("div", { class: "cov-head" },
+      h("a", { class: "issue", href: `#/task/${t.issue}` }, `#${t.issue}`),
+      openInTimeline(t.issue, releaseTicketUrl(t.issue, t)),
+      h("span", { class: "cov-title note", title: t.title }, t.title),
+      // Ignoring is rare, so it sits in the ⋯ menu at the card's top right rather than on the card.
+      actions.ignore && !t.ignored ? moreButton("More actions for this ticket", [["Ignore on this page",
+        "Not a real mismatch: take it off Mismatches and My tickets. It is kept under Ignored.", () => actions.ignore(t)]]) : null,
+      h("span", { class: "cov-statuses" },
+        h("span", { class: "cov-status", title: "What the release notes say (the most pressing of its repositories)" }, h("span", { class: "note" }, "Notes"), notePill(t.state)),
+        noteAttention(t) ? h("span", { class: `rel-vs ${worstFlag(t)}`, title: "The release notes and Timeline disagree" }, "≠") : null,
+        h("span", { class: "cov-status", title: "Where the task is in Timeline" }, h("span", { class: "note" }, "Timeline"), stagePill(t.timeline))),
+      t.unread && t.unread.length ? h("span", { class: "note", title: "These repositories could not be read from GitHub." }, `not read: ${t.unread.join(", ")}`) : null),
+    releaseIgnoreBar(t, actions),
+    noteFlags(t.flags),
+    repos.length ? repos.map(([name, row]) => releaseTicketRepo(name, row, openRelease))
+      : h("p", { class: "note rel-none" }, "No release note of the period lists this ticket, in either repository."));
+}
+
+// One ticket entry of a note. Your subscribed tickets carry their Timeline stage and what the notes say;
+// others only show a stage once you asked for it (one Timeline request per ticket).
+function releaseEntry(b, t, openTicket) {
+  const ignored = !t && releasesView.ignored.get(String(b.issue));
+  const status = t ? t.timeline : (ignored && ignored.timeline) || cache.statuses.get(b.issue);
+  return h("div", { class: `rel-entry${t ? " mine" : ""}${noteAttention(t) ? " flagged" : ""}` },
+    h("div", { class: "rel-entry-head" },
+      h("a", { class: "issue", href: `#/task/${b.issue}` }, `#${b.issue}`),
+      openInTimeline(b.issue, releaseTicketUrl(b.issue, t)),
+      h("span", { class: "rel-entry-title" }, b.title),
+      h("span", { class: "rel-entry-status" },
+        t ? h("button", { type: "button", class: "rel-yours", title: "You are subscribed to this ticket: show where the release notes put it", onclick: () => openTicket(b.issue) }, "Yours") : null,
+        ignored ? h("button", { type: "button", class: "rel-yours ignored", title: "On your ignore list: not compared on this page. Click to see it.", onclick: () => openTicket(b.issue) }, "Ignored") : null,
+        status && !status.error ? stageChip(status) : null,
+        t ? noteBadge(t) : null)),
+    noteAttention(t) ? noteFlags(t.flags.filter((f) => f.level !== "info")) : null,
+    b.text ? markdown(b.text, { github: true }) : null);
+}
+
+function releaseDetail(r, byIssue, openTicket, redraw) {
+  const unknown = r.tickets.filter((i) => !byIssue.has(i) && !cache.statuses.has(i));
+  const flagged = r.mine.filter((i) => noteAttention(byIssue.get(i)));
+  const load = unknown.length ? h("button", { type: "button", class: "btn ghost rel-load" }, `Show the Timeline stage of the other ${plural(unknown.length, "ticket")}`) : null;
+  if (load) load.addEventListener("click", async () => {
+    load.disabled = true;
+    load.textContent = "Asking Timeline…";
+    try { await loadStatuses(unknown); redraw(); } catch (error) { load.disabled = false; load.textContent = error.message; }
+  });
+  return h("section", { class: "card cov-card rel-card" },
+    h("div", { class: "cov-head" },
+      h("span", { class: "rel-date" }, dayMonth(r.published_at)),
+      h("span", { class: `badge rel-kind ${r.kind}` }, r.kind === "qa" ? "QA release" : "Production release"),
+      r.current ? h("span", { class: "badge ok", title: r.kind === "qa" ? "The newest QA release of this repository: what is on the QA server" : "The newest production release of this repository" },
+        r.kind === "qa" ? "Current QA" : "Latest production") : null,
+      h("span", { class: "rel-repo-name" }, r.repo),
+      r.url ? h("a", { class: "rel-gh", href: r.url, target: "_blank", rel: "noopener noreferrer" }, "Open on GitHub ↗") : null),
+    h("p", { class: "note rel-sub" }, h("code", { class: "rel-tag" }, r.tag), " · ", r.name, " · ", niceTime(r.published_at), r.target ? [" · from ", h("code", {}, r.target)] : null),
+    h("div", { class: "rel-sum" },
+      h("span", { class: "cov-info-chip" }, h("strong", {}, r.tickets.length), ` ticket${r.tickets.length === 1 ? "" : "s"}`),
+      h("span", { class: "cov-info-chip" }, h("strong", {}, r.mine.length), " yours"),
+      flagged.length ? h("span", { class: "cov-info-chip bad" }, h("strong", {}, flagged.length), " with a mismatch") : null,
+      load),
+    h("div", { class: "rel-note" }, r.blocks.length ? releaseNoteBlocks(r, byIssue, openTicket) : h("p", { class: "note" }, "This release has no note.")));
+}
+
+// The note with your tickets on top, then the rest in the note's own order (other tickets and lines like Hotfixes).
+function releaseNoteBlocks(r, byIssue, openTicket) {
+  const yours = new Set(r.mine);
+  const mine = r.blocks.filter((b) => b.issue && yours.has(b.issue));
+  const rest = r.blocks.filter((b) => !(b.issue && yours.has(b.issue)));
+  const block = (b) => (b.issue ? releaseEntry(b, byIssue.get(b.issue), openTicket) : h("div", { class: "rel-free" }, markdown(b.text, { github: true })));
+  if (!mine.length) return rest.map(block);
+  const others = rest.filter((b) => b.issue).length;
+  return [
+    h("p", { class: "rel-note-head mine" }, "Your tickets", h("span", { class: "count" }, mine.length)),
+    ...mine.map(block),
+    rest.length ? h("p", { class: "rel-note-head" }, others ? "Other tickets" : "Rest of the note", others ? h("span", { class: "count" }, others) : null) : null,
+    ...rest.map(block),
+  ];
+}
+
+// A row of the Mismatches tab: the ticket and what the notes and Timeline each say. Why they disagree is on the right.
+function releaseMismatchRow(t, selected, pick) {
+  const level = worstFlag(t);
+  const repos = Object.entries(t.repos || {});
+  const says = h("span", { class: "rel-mm-says" },
+    h("span", { class: "rel-side", title: "What the release notes say, per repository" }, h("span", { class: "note" }, "Notes"),
+      repos.length ? repos.map(([name, r]) => h("span", { class: "rel-side-repo" }, h("span", { class: "rel-side-name" }, name), notePill(r.state))) : notePill("none")),
+    h("span", { class: `rel-vs ${level}`, title: level === "info" ? "Agree, but long on QA" : "The release notes and Timeline disagree" }, level === "info" ? "·" : "≠"),
+    h("span", { class: "rel-side", title: "Where the task is in Timeline" }, h("span", { class: "note" }, "Timeline"), stagePill(t.timeline)));
+  const row = h("div", { class: `cov-li rel-mm-li${selected ? " sel" : ""}`, role: "option", tabindex: selected ? "0" : "-1", "aria-selected": String(selected), "data-key": t.issue },
+    h("span", { class: `cov-dot m-${level}` }),
+    h("span", { class: "cov-li-num rel-num" }, `#${t.issue}`, openInTimeline(t.issue, releaseTicketUrl(t.issue, t))),
+    h("span", { class: "cov-li-main" },
+      h("span", { class: "cov-li-title", title: t.title }, t.title),
+      says),
+    h("span", { class: `badge ${NOTE_FLAG[level][1]}` }, NOTE_FLAG[level][0]));
+  row.addEventListener("click", () => pick(String(t.issue), false));
+  row.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") { event.preventDefault(); pick(String(t.issue), false); }
+  });
+  return row;
+}
+
+function releaseRow(r, byIssue, selected, pick) {
+  const flagged = r.mine.some((i) => noteAttention(byIssue.get(i)));
+  const row = h("div", { class: `cov-li rel-li${selected ? " sel" : ""}`, role: "option", tabindex: selected ? "0" : "-1", "aria-selected": String(selected), "data-key": releaseKey(r) },
+    h("span", { class: `cov-dot k-${r.kind}`, title: `${KIND_LABEL[r.kind]} release` }),
+    h("span", { class: "rel-li-main" },
+      h("span", { class: "rel-li-date" }, dayMonth(r.published_at),
+        kindPill(r.kind),
+        r.current ? h("span", { class: "rel-current" }, r.kind === "qa" ? "current" : "latest") : null),
+      h("span", { class: "rel-li-sub" }, h("span", { class: "rel-li-tag" }, r.tag), h("span", { class: "rel-li-repo" }, r.repo))),
+    h("span", { class: "rel-li-counts" },
+      r.mine.length ? h("span", { class: `rel-mine-count${flagged ? " flagged" : ""}`, title: `${plural(r.mine.length, "ticket")} of yours${flagged ? ", with a mismatch" : ""}` }, r.mine.length) : null,
+      h("span", { class: "rel-count", title: plural(r.tickets.length, "ticket") }, r.tickets.length)));
+  row.addEventListener("click", () => pick(releaseKey(r), false));
+  row.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") { event.preventDefault(); pick(releaseKey(r), false); }
+  });
+  return row;
+}
+
+function releaseTicketRow(t, selected, pick) {
+  const row = h("div", { class: `cov-li rel-tk-li${selected ? " sel" : ""}`, role: "option", tabindex: selected ? "0" : "-1", "aria-selected": String(selected), "data-key": t.issue },
+    h("span", { class: `cov-dot n-${t.state}` }),
+    h("span", { class: "cov-li-num rel-num" }, `#${t.issue}`, openInTimeline(t.issue, releaseTicketUrl(t.issue, t))),
+    h("span", { class: "cov-li-main" },
+      h("span", { class: "cov-li-title", title: t.title }, t.title),
+      rail(t.timeline && t.timeline.stages ? { stages: t.timeline.stages } : null)),
+    noteBadge(t));
+  row.addEventListener("click", () => pick(String(t.issue), false));
+  row.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") { event.preventDefault(); pick(String(t.issue), false); }
+  });
+  return row;
+}
+
+function releaseIgnoredRow(t, selected, pick) {
+  const row = h("div", { class: `cov-li rel-tk-li rel-ig-li${selected ? " sel" : ""}`, role: "option", tabindex: selected ? "0" : "-1", "aria-selected": String(selected), "data-key": t.issue },
+    h("span", { class: "cov-dot n-ignored" }),
+    h("span", { class: "cov-li-num rel-num" }, `#${t.issue}`, openInTimeline(t.issue, releaseTicketUrl(t.issue, t))),
+    h("span", { class: "cov-li-main" },
+      h("span", { class: "cov-li-title", title: t.title }, t.title || t.ignored.title || "(no title)"),
+      h("span", { class: "rel-ig-why", title: t.ignored.note || "" }, t.ignored.note || "No reason given", " · ", dayMonth(t.ignored.ignored_at))),
+    (t.flags || []).length ? noteBadge(t) : null);
+  row.addEventListener("click", () => pick(String(t.issue), false));
+  row.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") { event.preventDefault(); pick(String(t.issue), false); }
+  });
+  return row;
+}
+
+function segmented(options, current, onPick, label) {
+  return h("div", { class: "rel-seg", role: "group", "aria-label": label }, options.map(([value, text]) => {
+    const b = h("button", { type: "button", class: value === current ? "on" : "", "aria-pressed": String(value === current) }, text);
+    b.addEventListener("click", () => onPick(value));
+    return b;
+  }));
+}
+
+function renderReleases(report, results) {
+  const tickets = report.tickets || [];
+  const releases = report.releases || [];
+  const byIssue = new Map(tickets.map((t) => [String(t.issue), t]));
+  const ignored = report.ignored || [];
+  const v = releasesView;
+  v.ignored = new Map(ignored.map((t) => [String(t.issue), t]));
+  v.ticketUrl = typeof report.ticket_url === "string" && report.ticket_url.startsWith("https://timeline.panteon.no/") ? report.ticket_url : null;
+  if (v.info) {
+    put(v.info, [
+      ["Release notes since", niceDate(report.since, false), `Every GitHub release of duell-admin and duell-pos of the last ${report.days} days`],
+      report.subscribed_only ? ["Compared:", "your subscribed tickets", "Only tickets you are subscribed to in Timeline are compared with the notes"] : null,
+      ...Object.entries(report.newest_qa || {}).map(([repo, r]) => [`On QA in ${repo}:`, r.tag, `The newest QA release of ${repo}, ${dayMonth(r.published_at)}: a ticket it lists is on the QA server`]),
+    ].filter(Boolean).map(([a, b, hint]) => h("span", { class: "cov-info-chip", title: hint || "" }, a, " ", h("strong", {}, b))));
+  }
+  const head = [
+    ...Object.entries(report.errors || {}).map(([repo, message]) => h("p", { class: "error", role: "alert" }, `The releases of ${repo} could not be read: ${message}`)),
+    report.timeline_error ? h("p", { class: "error", role: "alert" }, `Timeline could not be read, so stages and most mismatch checks are missing: ${report.timeline_error}`) : null,
+  ];
+  const list = h("div", { class: "cov-list", role: "listbox", "aria-label": "Releases and tickets" });
+  const detail = h("div", { class: "cov-detail" });
+  const tabs = h("div", { class: "rel-tabs", role: "tablist", "aria-label": "Releases page" });
+  const controls = h("div", { class: "rel-controls" });
+  const flaggedTickets = tickets.filter((t) => (t.flags || []).length);
+  const mismatchCount = tickets.filter(noteAttention).length;
+  const search = h("input", { type: "search", class: "cov-search", "aria-label": "Search" });
+  search.value = v.query;
+
+  const openTicket = (issue) => {
+    if (v.ignored.has(String(issue))) Object.assign(v, { mode: "ignored", ignoredSel: String(issue), query: "" });
+    else Object.assign(v, { mode: "tickets", ticket: String(issue), query: "" });
+    search.value = "";
+    saveReleasesView();
+    draw(false);
+    detail.scrollTop = 0;
+  };
+  const openRelease = (key) => {
+    const r = releases.find((x) => releaseKey(x) === key);
+    if (!r) { toast("That release is older than the period read."); return; }
+    Object.assign(v, { mode: "releases", selected: key, query: "" });
+    if ((v.repo && v.repo !== r.repo) || (v.kind && v.kind !== r.kind) || (v.mine && !r.mine.length)) Object.assign(v, { repo: "", kind: "", mine: false });
+    search.value = "";
+    saveReleasesView();
+    draw(false);
+    detail.scrollTop = 0;
+  };
+
+  function releaseGroups() {
+    const q = v.query.trim().toLowerCase().replace(/^#/, "");
+    const shown = releases.filter((r) => (!v.repo || r.repo === v.repo) && (!v.kind || r.kind === v.kind) && (!v.mine || r.mine.length)
+      && (!q || r.tag.toLowerCase().includes(q) || String(r.name).toLowerCase().includes(q) || r.tickets.includes(q)
+        || r.blocks.some((b) => b.issue && String(b.title).toLowerCase().includes(q))));
+    const groups = new Map();
+    for (const r of shown) {
+      const d = new Date(r.published_at);
+      const month = Number.isNaN(d.getTime()) ? "" : d.toLocaleDateString("en-GB", { month: "long", year: "numeric" });
+      if (!groups.has(month)) groups.set(month, []);
+      groups.get(month).push(r);
+    }
+    return [...groups];
+  }
+  function mismatchGroups() {
+    const q = v.query.trim().toLowerCase().replace(/^#/, "");
+    const match = (t) => !q || String(t.issue).includes(q) || String(t.title || "").toLowerCase().includes(q);
+    return MISMATCH_GROUPS.map(([level, label, hint]) => [level, label, hint, flaggedTickets.filter((t) => match(t) && worstFlag(t) === level)])
+      .filter((g) => g[3].length);
+  }
+  function ticketGroups() {
+    const q = v.query.trim().toLowerCase().replace(/^#/, "");
+    const match = (t) => !q || String(t.issue).includes(q) || String(t.title || "").toLowerCase().includes(q);
+    return NOTE_GROUPS.map(([key, label, hint]) => [key, label, hint, tickets.filter((t) => match(t)
+      && (key === "attention" ? noteAttention(t) : !noteAttention(t) && t.state === key))]).filter((g) => g[3].length);
+  }
+  const folded = (key) => Boolean(v.collapsed[key]) && !v.query.trim();
+  function ignoredShown() {
+    const q = v.query.trim().toLowerCase().replace(/^#/, "");
+    return ignored.filter((t) => !q || String(t.issue).includes(q) || String(t.title || t.ignored.title).toLowerCase().includes(q)
+      || String(t.ignored.note).toLowerCase().includes(q));
+  }
+
+  // Both answer with the report as the page shows it, ignore list applied; nothing is rebuilt.
+  const actions = {
+    ignore: async (t) => {
+      const note = await askDialog({
+        title: `Ignore #${t.issue} on this page?`,
+        text: "It leaves Mismatches and My tickets, and the release notes stop counting it as yours. Nothing changes in Timeline or GitHub; it is kept under Ignored, where you can bring it back.",
+        label: "Why (optional, for later)", placeholder: "e.g. went live with another ticket", ok: "Ignore",
+      });
+      if (note === null) return;
+      try {
+        const { report: next } = await postJson("/api/releases/ignore", { issue: t.issue, note, title: t.title || "" });
+        if (next) renderReleases(next, results);
+        toast(`#${t.issue} is ignored on this page. It is listed under Ignored.`);
+      } catch (error) { toast(error.message, true); }
+    },
+    unignore: async (t) => {
+      try {
+        const { report: next } = await api(`/api/releases/ignore/${encodeURIComponent(t.issue)}`, { method: "DELETE", headers: writeHeaders });
+        if (next) renderReleases(next, results);
+        toast(`#${t.issue} is back on the page.`);
+      } catch (error) { toast(error.message, true); }
+    },
+  };
+
+  function draw(focus) {
+    put(tabs, [
+      ["mismatches", "Mismatches", mismatchCount, mismatchCount ? "bad" : "", "Your subscribed tickets where the release notes and Timeline disagree"],
+      ["releases", "Release notes", releases.length, "", "Every GitHub release of both repositories in the period, newest first"],
+      ["tickets", "My tickets", tickets.length, "", "Every ticket you are subscribed to, by what the release notes say"],
+      ["ignored", "Ignored", ignored.length, "", "Tickets you took off this page: they are not compared and do not count as yours"],
+    ].map(([mode, label, count, tone, hint]) => {
+      const tab = h("button", { type: "button", role: "tab", class: `rel-tab${v.mode === mode ? " on" : ""}`, "aria-selected": String(v.mode === mode), title: hint },
+        label, h("span", { class: `rel-tab-count ${tone}` }, count));
+      tab.addEventListener("click", () => { v.mode = mode; v.query = ""; search.value = ""; saveReleasesView(); draw(false); detail.scrollTop = 0; });
+      return tab;
+    }));
+    put(controls,
+      v.mode === "releases" ? h("div", { class: "rel-filters" },
+        segmented([["", "Both repos"], ["duell-admin", "duell-admin"], ["duell-pos", "duell-pos"]], v.repo, (repo) => { v.repo = repo; saveReleasesView(); draw(false); }, "Repository"),
+        segmented([["", "All"], ["qa", "QA"], ["prod", "Production"]], v.kind, (kind) => { v.kind = kind; saveReleasesView(); draw(false); }, "Kind"),
+        (() => {
+          const box = h("input", { type: "checkbox" });
+          box.checked = v.mine;
+          box.addEventListener("change", () => { v.mine = box.checked; saveReleasesView(); draw(false); });
+          return h("label", { class: "rel-mine-filter" }, box, " Only with my tickets");
+        })()) : null);
+    controls.hidden = v.mode !== "releases";
+    search.placeholder = v.mode === "releases" ? "Search tag, ticket number or title" : "Search ticket or title";
+    let current = null;
+    if (v.mode === "mismatches") {
+      const groups = mismatchGroups();
+      const flat = groups.flatMap(([, , , items]) => items);
+      if (!flat.some((t) => String(t.issue) === v.flagged)) v.flagged = flat.length ? String(flat[0].issue) : "";
+      put(list, groups.length ? groups.flatMap(([level, label, hint, items]) => [
+        h("div", { class: `cov-gh${level === "missing" ? " attn" : ""}`, title: hint }, h("span", { class: `cov-dot m-${level}` }), label, h("span", { class: "count" }, items.length)),
+        ...items.map((t) => releaseMismatchRow(t, String(t.issue) === v.flagged, pick)),
+      ]) : flaggedTickets.length ? h("p", { class: "cov-empty" }, "No ticket matches.")
+        : h("p", { class: "rel-agree" }, "✓ The release notes agree with Timeline for every ticket you are subscribed to",
+          ignored.length ? ` (${plural(ignored.length, "ignored ticket")} not compared).` : "."));
+      current = byIssue.get(v.flagged);
+      put(detail, current ? releaseTicket(current, openRelease, actions) : null);
+    } else if (v.mode === "releases") {
+      const groups = releaseGroups();
+      const flat = groups.flatMap(([, items]) => items);
+      if (!flat.some((r) => releaseKey(r) === v.selected)) v.selected = flat.length ? releaseKey(flat[0]) : "";
+      put(list, flat.length ? groups.flatMap(([month, items]) => [
+        h("div", { class: "cov-gh" }, month, h("span", { class: "count" }, items.length)),
+        ...items.map((r) => releaseRow(r, byIssue, releaseKey(r) === v.selected, pick)),
+      ]) : h("p", { class: "cov-empty" }, releases.length ? "No release matches." : "No releases found in the period."));
+      current = releases.find((r) => releaseKey(r) === v.selected);
+      put(detail, current ? releaseDetail(current, byIssue, openTicket, () => draw(false)) : null);
+    } else if (v.mode === "tickets") {
+      const groups = ticketGroups();
+      const flat = groups.flatMap(([key, , , items]) => (folded(key) ? [] : items));
+      if (!flat.some((t) => String(t.issue) === v.ticket)) v.ticket = flat.length ? String(flat[0].issue) : "";
+      put(list, groups.length ? groups.flatMap(([key, label, hint, items]) => {
+        const gh = h("button", { type: "button", class: `cov-gh${key === "attention" ? " attn" : ""}`, title: hint, "aria-expanded": String(!folded(key)) },
+          key === "attention" ? null : h("span", { class: `cov-dot n-${key}` }), label, h("span", { class: "count" }, items.length), h("span", { class: "cov-fold" }, folded(key) ? "▸" : "▾"));
+        gh.addEventListener("click", () => { if (!v.query.trim()) { v.collapsed[key] = !folded(key); draw(false); } });
+        return [gh, ...(folded(key) ? [] : items.map((t) => releaseTicketRow(t, String(t.issue) === v.ticket, pick)))];
+      }) : h("p", { class: "cov-empty" }, tickets.length ? "No ticket matches." : "You are not subscribed to any open ticket."));
+      current = byIssue.get(v.ticket);
+      put(detail, current ? releaseTicket(current, openRelease, actions) : null);
+    } else {
+      const shown = ignoredShown();
+      if (!shown.some((t) => String(t.issue) === v.ignoredSel)) v.ignoredSel = shown.length ? String(shown[0].issue) : "";
+      put(list, shown.length ? shown.map((t) => releaseIgnoredRow(t, String(t.issue) === v.ignoredSel, pick))
+        : h("p", { class: "cov-empty" }, ignored.length ? "No ticket matches."
+          : "No ticket is ignored. Use Ignore on this page on a ticket whose mismatch is not one."));
+      current = v.ignored.get(v.ignoredSel);
+      put(detail, current ? releaseTicket(current, openRelease, actions) : null);
+    }
+    if (focus) { const on = list.querySelector('[aria-selected="true"]'); if (on) on.focus(); }
+  }
+  function pick(key, focus) {
+    if (v.mode === "releases") v.selected = key;
+    else if (v.mode === "mismatches") v.flagged = key;
+    else if (v.mode === "ignored") v.ignoredSel = key;
+    else v.ticket = key;
+    draw(focus);
+    detail.scrollTop = 0;
+  }
+
+  list.addEventListener("keydown", (event) => {
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    const rows = [...list.querySelectorAll(".cov-li")];
+    const at = rows.findIndex((r) => r.getAttribute("aria-selected") === "true");
+    const next = rows[Math.max(0, Math.min(rows.length - 1, at + (event.key === "ArrowDown" ? 1 : -1)))];
+    if (!next) return;
+    event.preventDefault();
+    pick(next.dataset.key, true);
+  });
+  search.addEventListener("input", () => { v.query = search.value; draw(false); });
+
+  draw(false);
+  const layout = h("div", { class: "cov-layout rel-layout" }, h("div", { class: "cov-side" }, controls, search, list), detail);
+  put(results, head, tabs, layout);
+  // As on Coverage, the page itself does not scroll: the two boxes fill what is left of the window.
+  const fit = () => {
+    if (!layout.isConnected) { window.removeEventListener("resize", fit); return; }
+    layout.style.height = window.matchMedia("(max-width: 1000px)").matches ? "" : `${Math.max(360, window.innerHeight - layout.getBoundingClientRect().top - (parseFloat(getComputedStyle(main).paddingBottom) || 0))}px`;
+  };
+  if (v.fit) window.removeEventListener("resize", v.fit);
+  v.fit = fit;
+  window.addEventListener("resize", fit);
+  fit();
+}
+
+async function checkReleases(results, stamp, button, force) {
+  button.disabled = true;
+  let progress = null;
+  try {
+    let { report, step, log } = await api("/api/releases");
+    if (report) {
+      renderReleases(report, results);
+      setStamp(stamp, report.generated_at, utc);
+    }
+    const stale = !report || Date.now() - new Date(utc(report.generated_at)).getTime() > RELEASES_STALE_MS;
+    if (force || stale) {
+      stamp.textContent = "";
+      // As on Coverage, a rebuild the page starts by itself shows its steps like Check again does.
+      progress = coverageProgress("Reading the release notes", "Reading every GitHub release of both repositories and asking Timeline where the tickets you are subscribed to are. Nothing is changed; closing this window does not stop it.");
+      if (step) progress.update(log);
+      if (!report) put(results, loader("Reading the GitHub releases of both repositories…"));
+      const poll = setInterval(async () => {
+        try {
+          const { log } = await api("/api/releases");
+          if (progress) progress.update(log);
+        } catch { /* the build request reports real errors */ }
+      }, 700);
+      try {
+        ({ report } = await api("/api/releases", { method: "POST", headers: { "X-Timeline-Desk": "1" } }));
+      } finally {
+        clearInterval(poll);
+      }
+      renderReleases(report, results);
+      setStamp(stamp, report.generated_at, utc);
+      if (progress) progress.done((await api("/api/releases").catch(() => ({}))).log, report);
+    }
+  } catch (error) {
+    if (progress) progress.fail((await api("/api/releases").catch(() => ({}))).log, error.message);
+    stamp.textContent = "";
+    for (const old of results.querySelectorAll(".page-loading")) old.remove();
+    results.prepend(h("p", { class: "error", role: "alert" }, error.message));
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function showReleases(force) {
+  const view = currentView();
+  const results = h("div", { id: "releases-results" });
+  const stamp = h("span", { class: "stamp" });
+  const check = h("button", { type: "button", class: "btn ghost" }, "Check again");
+  check.addEventListener("click", () => checkReleases(results, stamp, check, true));
+  releasesView.info = h("div", { class: "cov-info" });
+  put(view, h("div", { class: "cov-page rel-page" },
+    h("div", { class: "cov-page-head" }, check, stamp, releasesView.info),
+    results));
+  await checkReleases(results, stamp, check, Boolean(force));
 }
 
 // ---- where a page's data comes from ---------------------------------------
@@ -3290,7 +4070,7 @@ const SOURCE_ICONS = {
 };
 const PAGE_SOURCES = {
   planner: ["live", "cache", "db", "git"], workflows: ["live", "cache", "db"], changes: ["db"], timeline: ["db"],
-  release: ["cache", "git"], coverage: ["db", "git"], task: ["live", "db", "git"], jira: ["live", "db"],
+  coverage: ["db", "git"], releases: ["live", "db", "git"], task: ["live", "db", "git"], jira: ["live", "db"],
 };
 
 function sourceIcons(kinds) {
@@ -3314,7 +4094,6 @@ const HELP_TOPIC_ICON = {
   workflows: "M6 3v12M18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM18 9a9 9 0 0 1-9 9",
   changes: "M7 4 3 8l4 4M3 8h14M17 20l4-4-4-4M21 16H7",
   timeline: "M12 2v20M12 6h7M12 12H5M12 18h7",
-  release: "M12 2l4 8h-8zM12 10v12M8 22h8",
   coverage: "M9 11l3 3 8-8M3 12a9 9 0 1 0 9-9",
   task: "M9 11l3 3 8-8M20 12v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h9",
   jira: "M4 4h5v16H4zM10 4h5v10h-5zM16 4h4v6h-4z",
@@ -3336,6 +4115,7 @@ function socketText(sock) {
 function minutesText(m) { return `${Number(m)} minute${Number(m) === 1 ? "" : "s"}`; }
 
 async function showHelp(arg) {
+  const view = currentView();
   loading("Loading help…");
   const about = await api("/api/about").catch(() => null);
   const sched = about && about.schedule;
@@ -3439,31 +4219,51 @@ async function showHelp(arg) {
 }
 
 // ---- routing --------------------------------------------------------------
+// A click on the menu is answered at once: the tab lights up and the page is replaced by its loading line
+// (and the bar under the header) before anything is fetched. Each visit gets a fresh container, so a slower
+// page you already left can't draw over this one, and the previous page's timers are stopped.
 async function route(force) {
   const [, rawName = "planner", arg] = (location.hash || "#/planner").split("/");
   const name = rawName === "board" ? "planner" : rawName; // old #/board links keep working
   let label = "Planner";
   stopLive();
+  clearTimeout(changesTimer);
+  clearTimeout(flowListTimer);
   for (const tab of document.querySelectorAll(".tabs a")) {
     if (tab.dataset.view === name) { tab.setAttribute("aria-current", "page"); label = tab.textContent; }
     else tab.removeAttribute("aria-current");
   }
   if (name === "help") label = "Help";
   document.getElementById("page-help").href = HELP_PAGES.some((p) => p.key === name) ? `#/help/${name}` : "#/help";
-  document.title = `${name === "task" && /^\d+$/.test(arg || "") ? `${label} #${arg}` : label} · Timeline Desk`;
+  const title = name === "task" && /^\d+$/.test(arg || "") ? `${label} #${arg}` : label;
+  document.title = `${title} · Timeline Desk`;
+  const page = h("div", { class: "page", "data-page": name });
+  pageEl = page;
+  put(main, page);
+  loading(`Loading ${title}…`);
   try {
     if (name === "changes") await showChanges(false, force);
     else if (name === "timeline") await showTimeline(force);
-    else if (name === "release") await showRelease(force);
     else if (name === "coverage") await showCoverage(force);
+    else if (name === "releases") await showReleases(force);
     else if (name === "jira") await showJira();
     else if (name === "workflows") await showWorkflows(arg);
     else if (name === "help") await showHelp(arg);
     else if (name === "task") await showTask(arg ? decodeURIComponent(arg) : "", force);
     else await showPlanner(force);
   } catch (error) {
-    showError(error);
+    if (page === pageEl) showError(error);
   }
+}
+
+// A click on the tab of the page you are on has no hash change to wait for: draw the page again instead.
+for (const tab of document.querySelectorAll(".tabs a")) {
+  tab.addEventListener("click", (e) => {
+    if (e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;  // opening it elsewhere
+    if (tab.getAttribute("href") !== location.hash) return;  // hashchange routes it
+    e.preventDefault();
+    route(false);
+  });
 }
 
 document.getElementById("refresh").addEventListener("click", async () => {

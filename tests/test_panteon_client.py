@@ -866,11 +866,36 @@ def test_parse_commits():
     items = [
         {"id": 1, "field_name": "Comment Added", "task_comment": {"description": "hi"}},
         {"id": 2, "field_name": "Commit Added", "created_at": "01.10.2026 11:00", "employee": {"name": "Ann"},
-         "task_commit": {"description": "Fix it", "commit_url": "https://github.com/o/r/commit/abc1234"}},
+         "task_commit": {"description": "Fix it", "commit_url": "https://github.com/o/r/commit/abc1234",
+                         "commit_sha": "abc1234"}},
     ]
     assert pc.parse_commits(items) == [
         {"id": 2, "author": "Ann", "created_at": "01.10.2026 11:00", "message": "Fix it",
-         "url": "https://github.com/o/r/commit/abc1234"}]
+         "url": "https://github.com/o/r/commit/abc1234", "sha": "abc1234"}]
+
+
+def test_parse_changes_keeps_field_changes_between_the_comments():
+    items = [
+        {"id": 1, "field_name": "Comment Added", "task_comment": {"description": "hi"}},
+        {"id": 2, "field_name": "Commit Added", "task_commit": {"description": "Fix it"}},
+        {"id": 3, "field_name": "Group", "original_value": "2026 Q2", "updated_value": "Devops",
+         "created_at": "26.08.2026 23:28", "employee": {"name": "Peter", "photo": "p.jpg"}},
+        {"id": 4, "field_name": "Status", "original_value": "Dev", "updated_value": "QA",
+         "created_at": "27.08.2026 10:00", "employee_name": "Ann"},
+        {"id": 5, "field_name": "Checklist Status", "checklist_title": "QA review", "original_value": None,
+         "updated_value": "In progress", "created_at": "28.08.2026 09:00"},
+        {"id": 6, "field_name": "Estimated Hours", "original_value": 12, "updated_value": 8},
+    ]
+    assert pc.parse_changes(items) == [
+        {"id": 3, "kind": "field", "field": "Group", "old": "2026 Q2", "new": "Devops",
+         "author": "Peter", "photo": "p.jpg", "created_at": "26.08.2026 23:28"},
+        {"id": 4, "kind": "status", "field": "Status", "old": "Dev", "new": "QA",
+         "author": "Ann", "photo": None, "created_at": "27.08.2026 10:00"},
+        {"id": 5, "kind": "field", "field": "Checklist Status: QA review", "old": None, "new": "In progress",
+         "author": "Unknown", "photo": None, "created_at": "28.08.2026 09:00"},
+        {"id": 6, "kind": "field", "field": "Estimated Hours", "old": "12", "new": "8",
+         "author": "Unknown", "photo": None, "created_at": ""},
+    ]
 
 
 def test_extract_task_status_deadline_and_hours():

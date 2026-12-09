@@ -146,7 +146,8 @@ Everything is per person: your own token, your own planner, your own paths. Noth
 
 | Extra | Needs |
 |---|---|
-| Release view, `release-pr-check` skill | A duell-admin checkout at `../duell-admin` (or `DUELL_ADMIN_DIR`), and `gh auth login` with access to Panteon-norway |
+| PR badges and Create PR, Coverage, `release-pr-check` skill | A duell-admin checkout at `../duell-admin` (or `DUELL_ADMIN_DIR`), and `gh auth login` with access to Panteon-norway |
+| Releases tab | `gh auth login` with access to Panteon-norway (no checkout needed) |
 | Claude buttons | `cp timeline-desk.example.json timeline-desk.json`, set `claude` to the output of `which claude` (an nvm path changes when Node is upgraded). Linux with `gnome-terminal` only for now |
 | Always-on service | Linux with systemd: `scripts/dashboard-service.sh install` |
 
@@ -216,7 +217,7 @@ The file is written to `<base>/timeline/<issue_id>/task.md`, where `<base>` is:
 
 ## 🖥️ Timeline desk (local dashboard)
 
-A web view over the same data: your planner as a board, planner changes day by day, the pending duell-admin releases, and a readable task view. Every task shows a six-segment **stage rail** (RSD → Estimate → Development → Testing → QA → Live), coloured by each stage's progress.
+A web view over the same data: your planner as a board, planner changes day by day, release coverage of your commits, the GitHub release notes of both repos checked against Timeline, and a readable task view. Every task shows a six-segment **stage rail** (RSD → Estimate → Development → Testing → QA → Live), coloured by each stage's progress.
 
 **Always on (recommended, Linux):** install it once as a systemd *user* service. It then starts at login, restarts if it crashes, and lives at **http://timeline.localhost:8765**. No sudo is needed: `*.localhost` names resolve to your own machine without editing `/etc/hosts`.
 
@@ -240,7 +241,6 @@ The service runs the code in this checkout. There is no build step: after editin
 |---|---|
 | Board | Now / Next / Coming up columns with deadline flags (overdue, due soon), support tasks and stage rails |
 | Changes | New, removed, moved and changed tasks with the time they were detected, from the `database/timeline_task.db` snapshots; the dashboard checks the planner every 30 minutes (`--interval` or `TIMELINE_SNAPSHOT_MINUTES`), Refresh checks it immediately |
-| Release | Pending duell-admin PRs grouped by destination (into `qa-release` / into `master`): verdict (ready / needs notes / blocked), CI, Timeline stage, release-note problems, "not via QA" warnings, and each PR's description. "Check again" runs `git fetch` and the `gh` lookups (about 10 s) |
 | Task | Description and conversation of any task, with safe markdown rendering, and the task's **workflow** panel (see below) |
 | Work | The task worktrees the workflows made: size, uncommitted changes, commits that exist only there, the workflow's status; Remove (worktree) or Remove + branch |
 
@@ -288,7 +288,7 @@ More on the same page (see `docs/workflow-roadmap.md` §10 for details):
 - Set up boards once: `cp timeline-desk.example.json timeline-desk.json` and edit it (board/list id → repo path and base branch, the `claude` binary, the terminal; `gnome-terminal` by default). It's gitignored and re-read on every request. A board without a repo shows no workflow badge, and its tasks can't start one. If you installed `claude` with nvm, update the path after a Node upgrade.
 - Clean up on the **Work** tab. Removal never forces: git keeps a worktree with uncommitted changes, and `git branch -d` keeps a branch with commits that aren't merged anywhere.
 
-The Release view needs a duell-admin checkout (`DUELL_ADMIN_DIR`, `--repo-dir`, or `../duell-admin` next to this repo) and `gh auth login`. It only reads: `git fetch/log/rev-list` and `gh pr/release list`; it never merges, pushes, comments or creates releases. Release-note drafts, the QA-approval count and the translation/migration checks come from the `release-pr-check` skill.
+The PR badges, the task page's Pull requests box and Create PR need a duell-admin checkout (`DUELL_ADMIN_DIR`, `--repo-dir`, or `../duell-admin` next to this repo), a duell-pos one (`DUELL_POS_DIR`, `--pos-dir` or `../duell-pos`) and `gh auth login`. Checking only reads (`git fetch/log/rev-list/ls-remote`, `gh pr list`); the one write is Create PR, after you confirm it. Drafting release notes and the QA-approval count come from the `release-pr-check` skill. The **Releases** tab reads the release notes already published on GitHub for duell-admin and duell-pos (`gh api`, no checkout needed) and lists, above the notes, every ticket you are subscribed to where the notes and Timeline disagree: for example a ticket Timeline calls In QA that the newest QA release does not list, or one that was in a QA release, dropped out of a later one and never reached production.
 
 It uses the `.env` credentials and reads snapshots from `PANTEON_TIMELINE_DIR` (or `--base-dir`, or the current directory). It listens only on `127.0.0.1` and rejects requests whose Host header isn't `127.0.0.1`, `localhost` or `timeline.localhost`, because the pages show customer data. Nothing is written except the planner snapshot database.
 

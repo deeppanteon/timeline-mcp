@@ -37,6 +37,7 @@ import jira_board
 import panteon_client
 import release_check
 import release_coverage
+import release_notes
 import task_events
 import timeline_socket
 import work_session
@@ -121,15 +122,16 @@ IMAGE_TYPES = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "g
 IMMUTABLE = {"Cache-Control": "private, max-age=31536000, immutable"}
 
 
-class CoverageCache:
-    """The latest release coverage report, kept in memory. The scheduler and the Check again button rebuild it;
-    reading it never touches git. `step` says what a running rebuild is doing."""
+class ReportCache:
+    """The latest release coverage (or release notes) report, kept in memory. The scheduler and the Check again
+    button rebuild it; reading it never touches git or GitHub. `step` says what a running rebuild is doing."""
 
     def __init__(self):
         self.report: Optional[Dict[str, Any]] = None
         self.step: Optional[str] = None
         self.log: List[Dict[str, Any]] = []  # the steps of the latest rebuild: text, start time, seconds once finished
         self.error: Optional[str] = None
+        self.finished_at: Optional[float] = None  # when the latest rebuild succeeded (time.time())
         self.lock = threading.Lock()
 
     def begin(self) -> None:
@@ -145,6 +147,8 @@ class CoverageCache:
     def end(self, error: Optional[str] = None) -> None:
         self._close()
         self.step, self.error = None, error
+        if not error:
+            self.finished_at = time.time()
 
     def _close(self) -> None:
         if self.log and self.log[-1]["seconds"] is None:
@@ -159,6 +163,9 @@ class CoverageCache:
             out.append({"text": entry["text"], "running": live,
                         "seconds": round(now - entry["at"], 1) if live else entry["seconds"]})
         return out
+
+
+CoverageCache = ReportCache  # its first name, kept for the coverage callers
 
 
 def _respond(call: Callable[[], Any]) -> JSONResponse:
@@ -196,6 +203,9 @@ def create_app(
     pos_dir: Optional[str] = None,
     coverage_builder: Callable[..., Any] = release_coverage.build_coverage,
     coverage_cache: Optional[CoverageCache] = None,
+    releases_builder: Callable[..., Any] = release_notes.build_release_notes,
+    releases_cache: Optional[ReportCache] = None,
+    pr_task_lookup: Optional[Callable[[str], Dict[str, Any]]] = None,
 ) -> Starlette:
     """
     Builds the app. `user_id` and `base_dir` work as in fetch_my_day;
@@ -207,13 +217,17 @@ def create_app(
     ~/.claude), read for a run's conversation. `pr_runner` replaces the
     git/gh runner of the PR draft and create endpoints for tests. `pos_dir`
     is the duell-pos checkout (default: DUELL_POS_DIR, then ../duell-pos).
+    `pr_task_lookup(issue)` reads a task from Timeline for Write with AI
+    (default: `fetch_task_data`). `releases_builder` / `releases_cache`
+    build and keep the Releases page's report (release_notes.py).
     """
     git_kwargs = {"runner": work_runner} if work_runner else {}
     pr_kwargs = {"runner": pr_runner} if pr_runner else {}
     start_kwargs = {**git_kwargs, **({"launcher": work_launcher} if work_launcher else {})}
-    release = {"report": None, "step": None, "lock": threading.Lock()}
+    release = {"report": None, "lock": threading.Lock()}  # the latest PR guard report (release_builder)
     planners = planner_cache or PlannerCache()
     coverage = coverage_cache or CoverageCache()
+    releases = releases_cache or ReportCache()
     image_dir = Path(panteon_client.planner_db_path(base_dir)).parent / "images"
 
     def headers():
@@ -277,6 +291,7 @@ def create_app(
                 "description": meta.get("description") or "",
                 "comments": data["comments"],
                 "commits": data.get("commits") or [],
+                "changes": data.get("changes") or [],
             }
         return _respond(load)
 
@@ -310,32 +325,21 @@ def create_app(
             return Response(upstream.content, media_type=content_type, headers=IMMUTABLE)
         return proxy
 
-    def api_release(request: Request):
-        return JSONResponse({"report": release["report"]})
-
-    def api_release_progress(request: Request):
-        return JSONResponse({"step": release["step"]})
-
-    def api_release_refresh(request: Request):
+    def api_pr_guard_refresh(request: Request):
         # Runs git fetch, so it is a POST with the same header guard as snapshots.
         if request.headers.get("x-timeline-desk") != "1":
             return JSONResponse({"error": "Missing X-Timeline-Desk header."}, status_code=403)
 
         def build():
             with release["lock"]:
-                release["step"] = "Collecting your tickets (planner, watchlist, workflows)"
-                extra_ids = guard_candidates()
                 release["report"] = release_builder(
                     repo_dir=repo_dir,
                     pos_dir=pos_dir,
                     status_lookup=lambda ids: panteon_client.get_task_statuses(ids, headers()),
-                    extra_ids=extra_ids,
+                    extra_ids=guard_candidates(),
                     project_ok=guard_project_ok(),
-                    only_mine=True,
-                    progress=lambda text: release.update(step=text),
                 )
-                release["step"] = None
-            return {"report": release["report"]}
+            return {"guard": release["report"]["guard"], "generated_at": release["report"]["generated_at"]}
         return _respond(build)
 
     def api_coverage(request: Request):
@@ -351,6 +355,44 @@ def create_app(
         return run_coverage(coverage, coverage_builder, work_config(), base_dir, repo_dir, pos_dir,
                             lambda ids: panteon_client.get_task_statuses(ids, headers()),
                             lambda: task_events.my_subscribed_issues(headers(), jira_projects(), resolved_user()))
+
+    def shown_releases(report: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        # The ignore list is applied on every read, so ignoring a ticket needs no rebuild.
+        return release_notes.apply_ignored(report, release_notes.ignored_tickets(base_dir))
+
+    def api_releases(request: Request):
+        return JSONResponse({"report": shown_releases(releases.report), "step": releases.step, "log": releases.steps(),
+                             "error": releases.error})
+
+    def api_releases_refresh(request: Request):
+        # Calls GitHub and Timeline (no git fetch); a POST with the header guard like the other rebuilds.
+        if request.headers.get("x-timeline-desk") != "1":
+            return JSONResponse({"error": "Missing X-Timeline-Desk header."}, status_code=403)
+        return _respond(lambda: {"report": shown_releases(run_release_notes(
+            releases, releases_builder, work_config(),
+            lambda ids: panteon_client.get_task_statuses(ids, headers()),
+            lambda: task_events.my_subscribed_issues(headers(), jira_projects(), resolved_user())))})
+
+    async def api_releases_ignore(request: Request):
+        denied = guarded(request)
+        if denied:
+            return denied
+        body = await json_body(request)
+
+        def ignore():
+            release_notes.ignore_ticket(base_dir, body.get("issue"), body.get("note"), body.get("title"))
+            return {"report": shown_releases(releases.report)}
+        return await run_in_threadpool(_respond, ignore)
+
+    def api_releases_unignore(request: Request):
+        denied = guarded(request)
+        if denied:
+            return denied
+
+        def unignore():
+            release_notes.unignore_ticket(base_dir, request.path_params["issue"])
+            return {"report": shown_releases(releases.report)}
+        return _respond(unignore)
 
     def guard_candidates() -> List[str]:
         """The user's own tickets, whose stage should match their PRs: planner, watchlist (watched), active workflows."""
@@ -377,12 +419,16 @@ def create_app(
         return JSONResponse({"guard": report.get("guard") if report else None,
                              "generated_at": report.get("generated_at") if report else None})
 
+    def task_for_pr(issue: str) -> Dict[str, Any]:
+        return (pr_task_lookup or (lambda i: panteon_client.fetch_task_data(i, headers())))(issue)
+
     def repo_args(name: Any) -> Dict[str, Any]:
         """Which checkout a PR endpoint works in: duell-admin (default) or duell-pos."""
         name = name or release_check.ADMIN
         if name not in release_check.REPO_SPECS:
             raise ValueError(f"Unknown repository: {name!r}.")
-        return {"repo_dir": pos_dir if name == release_check.POS else repo_dir, "repo_name": name}
+        return {"repo_dir": pos_dir if name == release_check.POS else repo_dir, "repo_name": name,
+                "repo_dirs": {release_check.ADMIN: repo_dir, release_check.POS: pos_dir}}
 
     def api_pr_draft(request: Request):
         params = request.query_params
@@ -392,6 +438,17 @@ def create_app(
             return release_check.draft_pr(where["repo_dir"], params.get("issue"), params.get("base"),
                                           params.get("title") or "", repo_name=where["repo_name"], **pr_kwargs)
         return _respond(draft)
+
+    def api_pr_commits(request: Request):
+        # What the two Write with AI buttons would describe: every commit of the ticket and where it is.
+        params = request.query_params
+
+        def portions():
+            where = repo_args(params.get("repo"))
+            return release_check.pr_commit_portions(
+                where["repo_dir"], params.get("issue"), params.get("base"), params.get("head"), repo_name=where["repo_name"],
+                task_lookup=task_for_pr, repo_dirs=where["repo_dirs"], **pr_kwargs)
+        return _respond(portions)
 
     def api_pr_open(request: Request):
         def collect():
@@ -415,7 +472,8 @@ def create_app(
             where = repo_args(body.get("repo"))
             return release_check.ai_pr_body(
                 where["repo_dir"], body.get("issue"), body.get("base"), body.get("head"), str(body.get("title") or ""),
-                claude=work_config()["claude"], repo_name=where["repo_name"], **pr_kwargs)
+                claude=work_config()["claude"], repo_name=where["repo_name"], scope=str(body.get("scope") or "unreleased"),
+                task_lookup=task_for_pr, repo_dirs=where["repo_dirs"], **pr_kwargs)
         return await run_in_threadpool(_respond, describe)
 
     async def api_pr_create(request: Request):
@@ -455,7 +513,8 @@ def create_app(
                 raise LookupError("Unknown project.")
             return panteon_client.fetch_project_tasks(
                 wanted, headers(), resolved_user(), code=projects[wanted]["code"],
-                tab=request.query_params.get("tab") or None, support=request.query_params.get("support") == "1")
+                tab=request.query_params.get("tab") or None, support=request.query_params.get("support") == "1",
+                everyone=request.query_params.get("all") == "1")
         return _respond(load)
 
     def api_about(request: Request):
@@ -778,8 +837,9 @@ def create_app(
         if denied:
             return denied
         body = await json_body(request)
+        place = {"before": body.get("before")} if "before" in body else {}  # a drop says where; a status change doesn't
         return _respond(lambda: {"card": jira_board.move_card(request.path_params["issue"], body.get("status"), base_dir,
-                                                                pr_created=body.get("pr_created"))})
+                                                                pr_created=body.get("pr_created"), **place)})
 
     def api_jira_remove(request: Request):
         denied = guarded(request)
@@ -809,14 +869,17 @@ def create_app(
         Route("/api/task/{issue}", api_task),
         Route("/api/photo/{name}", storage_proxy("users")),
         Route("/api/attachment/{name}", storage_proxy("attachments")),
-        Route("/api/release", api_release),
-        Route("/api/release", api_release_refresh, methods=["POST"]),
-        Route("/api/release/progress", api_release_progress),
         Route("/api/coverage", api_coverage),
         Route("/api/coverage", api_coverage_refresh, methods=["POST"]),
+        Route("/api/releases", api_releases),
+        Route("/api/releases", api_releases_refresh, methods=["POST"]),
+        Route("/api/releases/ignore", api_releases_ignore, methods=["POST"]),
+        Route("/api/releases/ignore/{issue}", api_releases_unignore, methods=["DELETE"]),
         Route("/api/pr-guard", api_pr_guard),
+        Route("/api/pr-guard", api_pr_guard_refresh, methods=["POST"]),
         Route("/api/pr/draft", api_pr_draft),
         Route("/api/pr/describe", api_pr_describe, methods=["POST"]),
+        Route("/api/pr/commits", api_pr_commits),
         Route("/api/pr/open", api_pr_open),
         Route("/api/pr/create", api_pr_create, methods=["POST"]),
         Route("/api/project/{project}/tasks", api_project_tasks),
@@ -847,8 +910,12 @@ def run_coverage(cache: CoverageCache, builder: Callable[..., Any], config: Dict
                  repo_dir: Optional[str] = None, pos_dir: Optional[str] = None,
                  status_lookup: Optional[Callable[[List[str]], List[Dict[str, Any]]]] = None,
                  subscribed: Optional[Callable[[], Any]] = None) -> Dict[str, Any]:
-    """Rebuilds the coverage report into `cache`; one rebuild at a time (a second caller waits, then gets that result)."""
+    """Rebuilds the coverage report into `cache`; one rebuild at a time (a second caller waits, then gets that result:
+    opening the page while the startup check runs must not start a second full rebuild after it)."""
+    asked = time.time()
     with cache.lock:
+        if cache.report is not None and cache.finished_at is not None and cache.finished_at >= asked:
+            return cache.report
         cache.begin()
         try:
             cache.report = builder(
@@ -863,12 +930,46 @@ def run_coverage(cache: CoverageCache, builder: Callable[..., Any], config: Dict
             cache.end(str(exc) or exc.__class__.__name__)
             raise
         cache.end()
-        # Each ticket's Timeline page: its project's list code is in timeline-desk.json (repos keyed by that code).
-        codes = {str(repo["id"]): code for code, repo in (config.get("repos") or {}).items() if repo.get("id")}
-        for ticket in (cache.report or {}).get("tickets", []):
-            code = codes.get(str((ticket.get("timeline") or {}).get("project_id")))
-            if code:
-                ticket["url"] = panteon_client.task_url(ticket["issue"], code)
+        link_tickets(cache.report, config)
+        return cache.report
+
+
+def default_ticket_url(config: Dict[str, Any]) -> Optional[str]:
+    """The Timeline page of any ticket, as a template with `{issue}`, when exactly one board is set up in
+    timeline-desk.json. A release note does not say which project a ticket is in, and looking each one up would cost
+    a Timeline request per ticket, so a note's other tickets link through the one board, or not at all."""
+    codes = [code for code, repo in (config.get("repos") or {}).items() if repo.get("id")]
+    return panteon_client.task_url("{issue}", codes[0]) if len(codes) == 1 else None
+
+
+def link_tickets(report: Optional[Dict[str, Any]], config: Dict[str, Any]) -> None:
+    """Each ticket's Timeline page: its project's list code is in timeline-desk.json (repos keyed by that code)."""
+    codes = {str(repo["id"]): code for code, repo in (config.get("repos") or {}).items() if repo.get("id")}
+    for ticket in (report or {}).get("tickets", []):
+        code = codes.get(str((ticket.get("timeline") or {}).get("project_id")))
+        if code:
+            ticket["url"] = panteon_client.task_url(ticket["issue"], code)
+
+
+def run_release_notes(cache: ReportCache, builder: Callable[..., Any], config: Dict[str, Any],
+                      status_lookup: Optional[Callable[[List[str]], List[Dict[str, Any]]]] = None,
+                      subscribed: Optional[Callable[[], Any]] = None) -> Dict[str, Any]:
+    """Rebuilds the release notes report into `cache`, one rebuild at a time. A caller that had to wait for another
+    rebuild gets that one's result: it finished after this caller asked, so it is just as fresh."""
+    asked = time.time()
+    with cache.lock:
+        if cache.report is not None and cache.finished_at is not None and cache.finished_at >= asked:
+            return cache.report
+        cache.begin()
+        try:
+            cache.report = builder(status_lookup=status_lookup, subscribed=subscribed, progress=cache.note)
+        except Exception as exc:
+            cache.end(str(exc) or exc.__class__.__name__)
+            raise
+        cache.end()
+        link_tickets(cache.report, config)
+        if cache.report is not None:
+            cache.report["ticket_url"] = default_ticket_url(config)
         return cache.report
 
 
@@ -969,7 +1070,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--port", type=int, default=8765, help="Port on 127.0.0.1 (default 8765).")
     parser.add_argument("--user-id", default=None, help="Planner user id; defaults to PANTEON_USER_ID, then the bearer token's `sub`.")
-    parser.add_argument("--repo-dir", default=None, help="duell-admin checkout for the Release view; defaults to DUELL_ADMIN_DIR, then ../duell-admin.")
+    parser.add_argument("--repo-dir", default=None, help="duell-admin checkout for the PR guard and Create PR; defaults to DUELL_ADMIN_DIR, then ../duell-admin.")
     parser.add_argument("--pos-dir", default=None, help="duell-pos checkout for the PR guard; defaults to DUELL_POS_DIR, then ../duell-pos.")
     parser.add_argument("--base-dir", default=None, help="Where database/timeline_task.db (the planner snapshots) lives; defaults to PANTEON_TIMELINE_DIR or the current directory.")
     parser.add_argument("--interval", type=float, default=float(os.getenv("TIMELINE_SNAPSHOT_MINUTES") or DEFAULT_SNAPSHOT_MINUTES),

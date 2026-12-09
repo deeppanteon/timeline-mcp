@@ -130,6 +130,58 @@ def test_branch_commits_ignore_qa_merged_into_the_branch(admin):
     assert other not in [c["sha"] for c in commits]
 
 
+def test_branch_started_from_master_has_only_its_own_commits(admin):
+    """5186: a branch made from master must not count master's commits that the work base doesn't have yet."""
+    admin.checkout_branch("master")
+    hotfix = admin.commit("Fixing of invalid purchase order access", author="Other <o@example.com>")
+    admin.push("master")
+    admin.merge("qa-release", "master", "Merge branch 'master' into qa-release")
+    admin.push("qa-release")
+    admin.branch("5186-personalkollen", "master")
+    mine = admin.commit("TL #5186 Add Personalkollen integration")
+    admin.push("5186-personalkollen")
+    admin.sync()
+
+    sets = cov.release_sets(admin.repo, rc.ADMIN)
+    row = cov.ticket_coverage(admin.repo, rc.ADMIN, "5186", sets)
+    assert shas(row) == [mine] and hotfix not in shas(row)
+    assert row["state"] == "not_released"
+
+
+def test_merged_branch_keeps_its_own_commits(admin):
+    """Once merged into qa-release and master the branch's commits are on the bases, but still the ticket's."""
+    admin.checkout_branch("master")
+    admin.commit("someone's direct commit on master", author="Other <o@example.com>")
+    admin.push("master")
+    admin.branch("6100-thing", "master")
+    c1 = admin.commit("first, no ticket number")
+    c2 = admin.commit("second, no ticket number")
+    admin.push("6100-thing")
+    admin.merge("qa-release", "6100-thing", "Merge branch '6100-thing' into qa-release")
+    admin.push("qa-release")
+    admin.checkout_branch("6100-thing")
+    c3 = admin.commit("QA fix, no ticket number")
+    admin.push("6100-thing")
+    admin.merge("qa-release", "6100-thing", "Merge remote-tracking branch 'origin/6100-thing' into qa-release")
+    admin.merge("master", "6100-thing", "Merge pull request #9 from org/6100-thing")
+    admin.push("qa-release", "master")
+    admin.sync()
+
+    sets = cov.release_sets(admin.repo, rc.ADMIN)
+    row = cov.ticket_coverage(admin.repo, rc.ADMIN, "6100", sets)
+    assert set(shas(row)) == {c1, c2, c3}
+    assert row["state"] == "shipped"
+    assert {c["branch"] for c in row["commits"]} == {"6100-thing"}
+
+
+def test_merged_branch_name_from_merge_messages():
+    assert cov.merged_branch_name("Merge pull request #820 from Panteon-norway/6162-x") == "6162-x"
+    assert cov.merged_branch_name("Merge branch '5988-bug' into qa-release") == "5988-bug"
+    assert cov.merged_branch_name("Merge remote-tracking branch 'origin/6186-loomis' into qa-release") == "6186-loomis"
+    assert cov.merged_branch_name("Merge branch 'master' of https://github.com/Panteon-norway/duell-admin") == "master"
+    assert cov.merged_branch_name("TL #6186: vat changes") is None
+
+
 def test_ticket_number_matches_whole_numbers_only(admin):
     admin.branch("14542-different")
     admin.commit("TL #14542 not ours")
@@ -361,12 +413,12 @@ def test_stored_commits_survive_a_deleted_branch(admin, tmp_path):
     admin.branch("4542-gone")
     c1 = admin.commit("work without the ticket number in the message")
     admin.push("4542-gone")
-    admin.merge("qa-release", "4542-gone", "Merge branch '4542-gone'")
-    admin.push("qa-release")
     admin.sync()
     base = str(tmp_path / "base")
-    cov.build_repo_coverage(admin.repo, rc.ADMIN, ["4542"], base, now=at(1))
+    cov.build_repo_coverage(admin.repo, rc.ADMIN, ["4542"], base, now=at(1))  # seen before it was merged
 
+    admin.merge("qa-release", "4542-gone", "Merge 4542 into QA")  # a hand-written message that names no branch
+    admin.push("qa-release")
     git(admin.work, "push", "-q", "origin", "--delete", "4542-gone")
     admin.sync()
     assert cov.repo_coverage(admin.repo, rc.ADMIN, ["4542"]) == {}  # nothing finds it any more
@@ -725,7 +777,7 @@ def test_only_subscribed_tickets_are_read_and_shown(admin, pos, tmp_path, monkey
     asked = []
     read = []
     real = cov.ticket_coverage
-    monkeypatch.setattr(cov, "ticket_coverage", lambda repo, name, issue, sets: read.append(issue) or real(repo, name, issue, sets))
+    monkeypatch.setattr(cov, "ticket_coverage", lambda repo, name, issue, *rest: read.append(issue) or real(repo, name, issue, *rest))
 
     everyone = cov.build_coverage({}, ["me@example.com"], since="2000-01-01", base_dir=base, fetch=False, now=at(1))
     assert {t["issue"] for t in everyone["tickets"]} == {"100", "200"} and everyone["subscribed_only"] is False

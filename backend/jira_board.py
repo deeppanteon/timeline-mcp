@@ -19,6 +19,7 @@ REMOVED = "Removed"  # the to_status the bot is told when a card is taken off th
 STATUSES = ["To Do", "In Progress", "In Dev", "Dev Done", "Ready for QA", "On QA", "Ready for Release", "Done"]
 
 PR_STATUSES = ["Ready for QA", "Ready for Release"]  # the columns whose cards carry the "PR created" flag (set by hand)
+KEEP = object()  # move_card's default `before`: the card keeps its place in its own column
 
 
 def _now_iso(now: Optional[datetime]) -> str:
@@ -37,7 +38,8 @@ def list_cards(base_dir: Optional[str] = None) -> List[Dict[str, Any]]:
         return []
     try:
         rows = conn.execute(
-            "SELECT issue_number, title, status, code, support, pr_created FROM jira_cards ORDER BY added_at, issue_number"
+            "SELECT issue_number, title, status, code, support, pr_created FROM jira_cards "
+            "ORDER BY position, added_at, issue_number"
         ).fetchall()
     finally:
         conn.close()
@@ -83,7 +85,8 @@ def task_overview(issue: Any, headers: Dict[str, str]) -> Dict[str, Any]:
         "issue_id": issue_id, "task_id": pc.extract_task_id_from_data(raw), "title": meta["title"],
         "creator": meta["creator"], "created": meta["created_date"],
         "tags": meta["tags"], "description": _clip(meta["description"], OVERVIEW_DESCRIPTION),
-        "comments": comments, "commits": pc.parse_commits(items), "project_id": status["project_id"],
+        "comments": comments, "commits": pc.parse_commits(items), "changes": pc.parse_changes(items),
+        "project_id": status["project_id"],
         "stages": status["stages"], "release_state": status["release_state"], "task_status": status["task_status"],
         "stage_status": status["stage_status"], "deadline": status["deadline"],
         "deadline_flag": pc.deadline_flag(status["deadline"]),
@@ -164,7 +167,8 @@ def fill_missing_codes(headers: Dict[str, str], projects: Iterable[Dict[str, Any
 def add_cards(tasks: List[Dict[str, Any]], status: str, base_dir: Optional[str] = None,
               now: Optional[datetime] = None) -> List[Dict[str, Any]]:
     """Puts several tasks ({"issue_number", "title", "code", "support"}) on the board
-    in one column, all or none: a task already on the board refuses the whole batch."""
+    in one column, all or none: a task already on the board refuses the whole batch.
+    They go to the bottom of the column, in the given order."""
     status = _status(status)
     tasks = [{**t, "issue_number": task_events._issue(t["issue_number"])} for t in tasks]
     when = _now_iso(now)
@@ -174,10 +178,12 @@ def add_cards(tasks: List[Dict[str, Any]], status: str, base_dir: Optional[str] 
         for t in tasks:
             if t["issue_number"] in on_board:
                 raise ValueError(f"Task #{t['issue_number']} is already on the board.")
-        for t in tasks:
-            conn.execute("INSERT INTO jira_cards (issue_number, title, status, added_at, updated_at, code, support) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        bottom = conn.execute("SELECT COALESCE(MAX(position) + 1, 0) FROM jira_cards WHERE status = ?", (status,)).fetchone()[0]
+        for n, t in enumerate(tasks):
+            conn.execute("INSERT INTO jira_cards (issue_number, title, status, added_at, updated_at, code, support, position) "
+                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                          (t["issue_number"], t["title"], status, when, when, str(t["code"]) if t.get("code") else None,
-                          1 if t.get("support") else 0))
+                          1 if t.get("support") else 0, bottom + n))
             conn.execute("INSERT INTO jira_events (issue_number, title, from_status, to_status, occurred_at) VALUES (?, ?, NULL, ?, ?)",
                          (t["issue_number"], t["title"], status, when))
         conn.commit()
@@ -193,15 +199,28 @@ def add_card(issue: Any, title: str, status: str, base_dir: Optional[str] = None
     return add_cards([{"issue_number": issue, "title": title, "code": code, "support": support}], status, base_dir, now)[0]
 
 
+def _place(conn: sqlite3.Connection, issue: str, status: str, before: Optional[str]) -> None:
+    """Puts `issue` in front of the card `before` in the column `status` (at the bottom when `before` is None or
+    not in that column) and numbers the column's cards 0, 1, 2, … from the top."""
+    order = [i for (i,) in conn.execute("SELECT issue_number FROM jira_cards WHERE status = ? AND issue_number != ? "
+                                        "ORDER BY position, added_at, issue_number", (status, issue))]
+    order.insert(order.index(before) if before in order else len(order), issue)
+    conn.executemany("UPDATE jira_cards SET position = ? WHERE issue_number = ?", list(enumerate(order)))
+
+
 def move_card(issue: Any, status: str, base_dir: Optional[str] = None,
-              now: Optional[datetime] = None, pr_created: Optional[bool] = None) -> Dict[str, Any]:
+              now: Optional[datetime] = None, pr_created: Optional[bool] = None, before: Any = KEEP) -> Dict[str, Any]:
     """
     Moves a card to a column. The "PR created" flag belongs to one column, so it is cleared by a move to
     another column; `pr_created` sets it for a move into (or a drop within) Ready for QA / Ready for Release.
-    Changing only the flag is a local note: nothing is queued for the Jira bot.
+    `before` is where a drop puts the card in the column: in front of that card (an issue number), or at the
+    bottom (None). Left out, a card keeps its place in its own column and goes to the bottom of another one.
+    Changing only the flag or the order is a local note: nothing is queued for the Jira bot.
     """
     issue = task_events._issue(issue)
     status = _status(status)
+    if before is not KEEP and before not in (None, ""):
+        before = task_events._issue(before)
     conn = pc._open_planner_db(base_dir, create=False)
     if conn is None:
         raise LookupError(f"Task #{issue} isn't on the board.")
@@ -215,16 +234,17 @@ def move_card(issue: Any, status: str, base_dir: Optional[str] = None,
         flag = int(bool(pr_created)) if pr_created is not None else (int(bool(was_created)) if previous == status else 0)
         if status not in PR_STATUSES:
             flag = 0
-        if previous != status:  # dropping a card where it already is changes nothing
+        if previous != status:  # dropping a card in its own column is no change for the bot
             when = _now_iso(now)
             conn.execute("UPDATE jira_cards SET status = ?, pr_created = ?, updated_at = ? WHERE issue_number = ?",
                          (status, flag, when, issue))
             conn.execute("INSERT INTO jira_events (issue_number, title, from_status, to_status, occurred_at) VALUES (?, ?, ?, ?, ?)",
                          (issue, title, previous, status, when))
-            conn.commit()
         elif flag != was_created:
             conn.execute("UPDATE jira_cards SET pr_created = ? WHERE issue_number = ?", (flag, issue))
-            conn.commit()
+        if previous != status or before is not KEEP:
+            _place(conn, issue, status, None if before is KEEP else before or None)
+        conn.commit()
     finally:
         conn.close()
     return {"issue_number": issue, "title": title, "status": status, "pr_created": bool(flag)}

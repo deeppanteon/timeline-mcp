@@ -1,6 +1,5 @@
-"""release_check: parsing helpers and the full report over a fake git/gh runner."""
+"""release_check: parsing helpers and the PR guard report over a fake git/gh runner."""
 import json
-from datetime import date
 
 import pytest
 from starlette.testclient import TestClient
@@ -39,44 +38,8 @@ class TestParsing:
         assert rc.release_entry("- #4128 - Event channel\n  - Added the form tabs\n", "4128")["indent_ok"] is True
         assert rc.release_entry(body, "999") is None
 
-    def test_note_problems(self):
-        good = {"title": "PROD: #6034 - BUG: x", "body": "- #6034 - BUG: x\n  - Fixed course delete on update\n"}
-        assert rc.note_problems(good, "master", "6034", "BUG: x") == []
-        bad = {"title": "6034 fix", "body": "## Summary\n- [ ] tested\n- #6034 - Old title\n  - fixed\n"}
-        problems = rc.note_problems(bad, "master", "6034", "BUG: x")
-        assert "Title should start with PROD:" in problems
-        assert "Description has headings or checklists" in problems
-        assert "No change bullets under the entry" in problems
-        assert any(p.startswith("Entry title differs") for p in problems)
-        assert rc.note_problems({"title": "QA: 5", "body": ""}, "qa-release", "5555", None) == [
-            "No `- #5555 - <title>` entry in the description"]
 
-    def test_checks_summary_treats_snyk_as_warning(self):
-        summary = rc.summarize_checks([
-            {"__typename": "CheckRun", "name": "CI", "status": "COMPLETED", "conclusion": "FAILURE"},
-            {"__typename": "CheckRun", "name": "Lint", "status": "IN_PROGRESS", "conclusion": ""},
-            {"__typename": "StatusContext", "context": "security/snyk (phpanteon)", "state": "FAILURE"},
-            {"__typename": "StatusContext", "context": "other", "state": "SUCCESS"},
-        ])
-        assert summary["failed"] == ["CI"] and summary["pending"] == ["Lint"]
-        assert len(summary["warnings"]) == 1 and summary["total"] == 4
-
-    def test_versions(self):
-        assert rc.bump_version("v1.0.2.9") == "v1.0.3.0"
-        assert rc.bump_version("v1.0.3.1") == "v1.0.3.2"
-        releases = [
-            {"tagName": "v1.0.3.1", "isDraft": False, "publishedAt": "2026-10-16T01:47:17Z"},
-            {"tagName": "v1.0.3.1-qa", "isDraft": False, "publishedAt": "2026-10-15T05:22:56Z"},
-            {"tagName": "v1.0.3.0", "isDraft": False, "publishedAt": "2026-10-14T03:09:56Z"},
-        ]
-        v = rc.next_versions(releases)
-        assert v["latest_prod"] == {"tag": "v1.0.3.1", "date": "2026-10-16"}
-        assert v["next_prod"] == "v1.0.3.2" and v["next_qa"] == "v1.0.3.2-qa" and v["draft"] is None
-        v = rc.next_versions(releases + [{"tagName": "v1.0.3.2-qa", "isDraft": False}, {"tagName": "v1.0.3.2", "isDraft": True}])
-        assert v["draft"] == "v1.0.3.2" and v["next_prod"] == "v1.0.3.2" and v["next_qa"] == "v1.0.3.3-qa"
-
-
-# ---- full report over a fake repo ---------------------------------------
+# ---- the guard report over a fake repo ---------------------------------------
 LOG = "\n".join([
     "m4\x1fq3 b4\x1f2026-10-16T12:00:00+02:00\x1fMerge pull request #9 from Panteon-norway/2222-two",
     "m3\x1fq2 b3\x1f2026-10-15T12:00:00+02:00\x1fMerge branch 'hotfix-logs' into qa-release",
@@ -200,90 +163,71 @@ def pos(tmp_path):
     return str(path)
 
 
-def test_full_report(repo):
+def test_guard_report_is_read_only_and_covers_only_your_tickets(repo, pos):
     calls, looked_up = [], []
 
     def lookup(ids):
         looked_up.append(list(ids))
         return [STATUSES[i] for i in ids]
 
-    report = rc.build_report(repo, status_lookup=lookup, runner=fake_runner(calls), today=date(2026, 10, 16))
+    report = rc.build_report(repo, status_lookup=lookup, runner=fake_runner(calls), pos_dir=pos, extra_ids=["6666", "2222"])
+    assert looked_up == [["6666", "2222"]]  # one lookup, only your tickets: not 1111/4444/5555 of the open PRs
+    assert set(report) == {"generated_at", "fetched", "repo", "repo_dir", "guard", "timeline_error"}
+    rows = {r["issue_id"]: r for r in report["guard"]["rows"]}
+    assert set(rows) == {"6666", "2222"}
+    assert _sections(report)["2222"][rc.ADMIN]["checks"][0]["message"] == "On qa-release"  # merged into qa-release
+    # Read-only: the only commands are these, and no release list, CI rollup or PR bodies are read.
+    assert {c[:2] for c in calls} <= {("git", "remote"), ("git", "fetch"), ("git", "log"), ("git", "rev-list"), ("git", "ls-remote"), ("gh", "pr"), ("gh", "api")}
+    gh_pr = [c for c in calls if c[:2] == ("gh", "pr")]
+    assert gh_pr and all(c[2] == "list" and c[c.index("--json") + 1] == "number,headRefName,title,url" for c in gh_pr)
 
-    assert looked_up == [["1111", "2222", "4444", "5555"]]  # one lookup for every ticket
-    assert [t["issue_id"] for t in report["tickets"]] == ["1111", "2222"]  # oldest first, shipped dropped
-    assert report["no_ticket"][0]["branches"] == ["hotfix-logs"]
-    assert report["approval"] == {"approved": 1, "total": 3}
-    assert report["pending_qa"] == [{"issue_id": "4444", "number": 10, "title": "Four"}]
 
-    master = {p["number"]: p for p in report["prs"]["master"]}
-    assert master[11]["via_qa"] == "yes" and master[11]["verdict"] == "ready"
-    assert (master[12]["via_qa"], master[12]["commits_not_on_qa"]) == ("no", 2)
-    assert master[13]["via_qa"] == "no" and master[13]["commits_not_on_qa"] is None  # tip not fetched
-    assert master[14]["via_qa"] == "yes"
-    assert master[11]["body"] == "- #1111 - One\n  - Changed the first screen"
-    assert master[13]["verdict"] == "blocked" and master[13]["issue_id"] is None
-    qa_pr = report["prs"]["qa-release"][0]
-    assert qa_pr["problems"] == [] and qa_pr["verdict"] == "ready"  # no PROD: needed into qa-release
-    assert report["mismatches"] == []
-
-    notes = report["notes"]
-    assert notes["master"]["name"] == "Release note 16.10.2026 v1.0.3.2"
-    assert notes["master"]["body"].splitlines() == [
-        "- #1111 - One", "  - Changed the first screen",
-        "- #5555 - Five", "  - Direct fix for five",
-        "- Hotfixes", "  - PROD: quick css fix",
-        "- Not approved (held back)", "  - #2222 - Two — QA in progress",
+def test_tickets_on_qa_leaves_out_what_is_in_master():
+    merges = [
+        {"branch": "2222-two", "merged": "b4"},
+        {"branch": "hotfix-logs", "merged": "b3"},  # no ticket number
+        {"branch": "1212-master-merged-in", "merged": "b5"},  # its own commits are all in master
+        {"branch": "3333-shipped", "merged": "b0"},  # the tip itself is in master
+        {"branch": None, "merged": "b2"},
     ]
-    assert notes["qa"]["name"] == "QA Release note 16.10.2026 v1.0.3.2-qa"
-    assert notes["qa"]["body"].splitlines() == [
-        "- #1111 - One", "  - Changed the first screen",
-        "- #2222 - Two", "  - Updated the second report",
-        "- Hotfixes", "  - hotfix-logs",
-        "- Not approved (held back)", "  - #4444 - Four — not on QA yet",
-    ]
-    assert notes["drafted"] == []
-    # Read-only: the only commands are these.
-    assert {c[:2] for c in calls} <= {("git", "remote"), ("git", "fetch"), ("git", "log"), ("git", "rev-list"), ("git", "ls-remote"), ("gh", "pr"), ("gh", "release")}
-    assert all(c[2] == "list" for c in calls if c[0] == "gh")
+    asked = []
+
+    def shipped(sha):
+        asked.append(sha)
+        return sha == "b5"
+
+    assert rc.tickets_on_qa(merges, {"b0"}, shipped) == {"2222"}
+    assert asked == ["b4", "b5"]  # never for a tip already in master or a branch without a ticket
+    assert rc.tickets_on_qa(merges, {"b0"}) == {"2222", "1212"}
 
 
 def _guard_report(repo, pos, extra, runner=None, **kwargs):
     return rc.build_report(repo, status_lookup=lambda ids: [STATUSES[i] for i in ids], runner=runner or fake_runner([]),
-                           today=date(2026, 10, 16), extra_ids=extra, project_ok=lambda pid: pid == 16, pos_dir=pos, **kwargs)
+                           extra_ids=extra, project_ok=lambda pid: pid == 16, pos_dir=pos, **kwargs)
 
 
 def _sections(report):
     return {r["issue_id"]: {s["repo"]: s for s in r["sections"]} for r in report["guard"]["rows"]}
 
 
-def test_report_guard_covers_release_tickets_and_extras_of_this_project(repo, pos):
+def test_report_guard_checks_your_tickets_of_this_project(repo, pos):
     looked_up = []
 
     def lookup(ids):
         looked_up.append(list(ids))
         return [STATUSES[i] for i in ids]
 
-    report = rc.build_report(repo, status_lookup=lookup, runner=fake_runner([]), today=date(2026, 10, 16), pos_dir=pos,
-                             extra_ids=["6666", "7777", "3333", "1111"], project_ok=lambda pid: pid == 16)
-    assert looked_up == [["1111", "2222", "4444", "5555", "6666", "7777", "3333"]]  # still one lookup, no duplicates
+    report = rc.build_report(repo, status_lookup=lookup, runner=fake_runner([]), pos_dir=pos,
+                             extra_ids=["6666", "7777", "3333", "1111", "6666"], project_ok=lambda pid: pid == 16)
+    assert looked_up == [["6666", "7777", "3333", "1111"]]  # one lookup, no duplicates
     rows = {r["issue_id"]: r for r in report["guard"]["rows"]}
-    assert set(rows) == {"1111", "2222", "6666", "3333"}  # 7777 is another project; 4444/5555 are before QA
-    assert rows["1111"]["level"] == "ok" and rows["2222"]["level"] == "ok"
+    assert set(rows) == {"6666", "3333"}  # 7777 is another project, and 1111's project is unknown
     admin = _sections(report)["6666"][rc.ADMIN]
     assert rows["6666"]["level"] == "missing" and admin["checks"][0]["can_create"] is True and admin["checks"][0]["repo"] == rc.ADMIN
     assert _sections(report)["3333"][rc.ADMIN]["checks"][0]["pr"]["number"] == 7  # live: merged into master
-    assert report["guard"]["counts"] == {"ok": 3, "warn": 0, "missing": 1}
+    assert report["guard"]["counts"] == {"ok": 1, "warn": 0, "missing": 1}
     assert report["guard"]["rows"][0]["issue_id"] == "6666"  # worst first
-
-
-def test_only_mine_keeps_other_peoples_tickets_out_of_the_guard(repo, pos):
-    report = _guard_report(repo, pos, ["6666", "9999", "7777"], only_mine=True)
-    assert {r["issue_id"] for r in report["guard"]["rows"]} == {"6666", "9999"}  # not 1111/2222 (on qa-release), 7777 is another project
-    assert report["approval"]["total"] == 3 and len(report["tickets"]) == 2  # the rest of the report still covers every ticket
-    everyone = _guard_report(repo, pos, ["6666"])
-    assert {"1111", "2222", "6666"} <= {r["issue_id"] for r in everyone["guard"]["rows"]}
-    nobody = _guard_report(repo, pos, [], only_mine=True)
-    assert nobody["guard"]["rows"] == [] and nobody["guard"]["checked"] == 0
+    assert _guard_report(repo, pos, [])["guard"]["rows"] == []  # no tickets of yours: nothing is checked
 
 
 def test_ticket_with_work_in_only_one_repo_is_not_red_in_the_other(repo, pos):
@@ -370,7 +314,7 @@ def test_report_guard_keeps_the_button_when_branches_cannot_be_listed(repo, pos)
 
 def test_report_guard_without_a_filter_keeps_every_extra(repo, pos):
     report = rc.build_report(repo, status_lookup=lambda ids: [STATUSES[i] for i in ids], runner=fake_runner([]),
-                             today=date(2026, 10, 16), extra_ids=["7777"], pos_dir=pos)
+                             extra_ids=["7777"], pos_dir=pos)
     assert "7777" in {r["issue_id"] for r in report["guard"]["rows"]}
 
 
@@ -378,15 +322,14 @@ def test_timeline_failure_keeps_git_side(repo):
     def lookup(ids):
         raise PermissionError("Panteon credentials rejected")
 
-    report = rc.build_report(repo, status_lookup=lookup, runner=fake_runner([]), today=date(2026, 10, 16))
+    report = rc.build_report(repo, status_lookup=lookup, runner=fake_runner([]), extra_ids=["6666"])
     assert report["timeline_error"] == "Panteon credentials rejected"
-    assert report["approval"]["approved"] == 0 and len(report["tickets"]) == 2
     assert report["guard"]["rows"] == [] and report["guard"]["timeline_error"] == "Panteon credentials rejected"
 
 
 def test_no_fetch_skips_git_fetch(repo):
     calls = []
-    rc.build_report(repo, status_lookup=None, fetch=False, runner=fake_runner(calls), today=date(2026, 10, 16))
+    rc.build_report(repo, status_lookup=None, fetch=False, runner=fake_runner(calls))
     assert not any(c[:2] == ("git", "fetch") for c in calls)
 
 
@@ -416,7 +359,7 @@ def client(monkeypatch, tmp_path):
 
     def builder(repo_dir=None, status_lookup=None, **kwargs):
         seen["repo_dir"] = repo_dir
-        return {"approval": {"approved": 1, "total": 2}}
+        return {"generated_at": "2026-10-16T12:00:00+02:00", "guard": {"rows": [], "checked": 0}}
 
     app = dashboard.create_app(user_id=135, base_dir=str(tmp_path), repo_dir="/x/duell-admin", release_builder=builder)
     client = TestClient(app, base_url="http://127.0.0.1:8765")
@@ -424,24 +367,26 @@ def client(monkeypatch, tmp_path):
     return client
 
 
-def test_release_get_is_cache_only(client):
-    assert client.get("/api/release").json() == {"report": None}
+def test_the_release_page_endpoints_are_gone(client):
+    assert client.get("/api/release").status_code == 404
+    assert client.get("/api/release/progress").status_code == 404
+    assert client.post("/api/release", headers={"X-Timeline-Desk": "1"}).status_code in (404, 405)
     assert client.seen == {}
 
 
-def test_release_refresh_needs_header(client):
-    assert client.post("/api/release").status_code == 403
-    response = client.post("/api/release", headers={"X-Timeline-Desk": "1"})
-    assert response.status_code == 200 and response.json()["report"]["approval"]["approved"] == 1
+def test_guard_refresh_needs_header(client):
+    assert client.post("/api/pr-guard").status_code == 403 and client.seen == {}
+    response = client.post("/api/pr-guard", headers={"X-Timeline-Desk": "1"})
+    assert response.status_code == 200 and response.json() == {"guard": {"rows": [], "checked": 0}, "generated_at": "2026-10-16T12:00:00+02:00"}
     assert client.seen["repo_dir"] == "/x/duell-admin"
-    assert client.get("/api/release").json()["report"]["approval"]["total"] == 2
+    assert client.get("/api/pr-guard").json()["guard"]["checked"] == 0
 
 
-def test_release_errors_map_to_502(monkeypatch, tmp_path):
+def test_guard_errors_map_to_502(monkeypatch, tmp_path):
     def builder(**kwargs):
         raise rc.ReleaseCheckError("`gh` is not installed.")
     app = dashboard.create_app(user_id=135, base_dir=str(tmp_path), release_builder=builder)
-    response = TestClient(app, base_url="http://127.0.0.1:8765").post("/api/release", headers={"X-Timeline-Desk": "1"})
+    response = TestClient(app, base_url="http://127.0.0.1:8765").post("/api/pr-guard", headers={"X-Timeline-Desk": "1"})
     assert response.status_code == 502 and response.json()["error"] == "`gh` is not installed."
 
 
@@ -475,16 +420,29 @@ def _guard(state, qa=(), master=(), on_qa=False, branches=HAS_BRANCH, pos=None, 
 
 
 class TestPrGuard:
-    def test_before_qa_is_not_checked(self):
+    def test_before_qa_without_an_open_pr_is_left_out(self):
         result = rc.pr_guard([{"issue_id": "5000", "release_state": "before qa"}], {}, {})
         assert result == {"rows": [], "counts": {"ok": 0, "warn": 0, "missing": 0}, "checked": 0, "skipped": 1, "errors": {}}
+        assert _guard("before qa") is None  # a branch in development: nothing to say yet
+        assert _guard("before qa", qa=[_found(1, "merged")]) is None  # an earlier QA round is no reason either
+
+    def test_before_qa_lists_an_open_pr_and_code_already_on_qa(self):
+        row = _guard("before qa", qa=[_found(1, "open")])
+        assert row["level"] == "ok"
+        assert [c["message"] for c in row["checks"]] == ["PR #1 into qa-release is open"]
+        row = _guard("before qa", master=[_found(2, "open")])  # straight to production
+        assert row["level"] == "ok" and [c["base"] for c in row["checks"]] == ["master"]
+        row = _guard("before qa", on_qa=True)
+        assert row["level"] == "warn" and "still before QA" in row["summary"]
+        assert not row["checks"][0]["can_create"]
 
     @pytest.mark.parametrize("state", ["in qa", "qa blocked"])
     def test_in_qa_needs_a_qa_pr(self, state):
         row = _guard(state)
         assert row["level"] == "missing" and row["summary"] == "duell-admin: No PR into qa-release"
         assert row["checks"][0]["can_create"] is True
-        assert _guard(state, qa=[_found(1, "merged")])["level"] == "ok"
+        done = _guard(state, qa=[_found(1, "merged")])
+        assert done["level"] == "ok"
 
     def test_create_needs_a_branch_with_the_ticket_number(self):
         none = _guard("in qa", branches={"4999": ["4999-x"]})  # other tickets' branches don't count
@@ -526,13 +484,17 @@ class TestPrGuard:
     def test_straight_to_master_waives_the_qa_pr(self):
         assert _guard("qa approved", master=[_found(2, "merged")])["level"] == "ok"
 
-    def test_live_needs_a_merged_prod_pr(self):
-        assert _guard("live", master=[_found(2, "merged")])["level"] == "ok"
+    def test_live_only_reports_a_pr_that_is_still_open(self):
+        row = _guard("live", master=[_found(2, "merged")])
+        assert row["level"] == "ok"
         row = _guard("live", master=[_found(2, "open")])
         assert row["level"] == "warn" and "isn't merged" in row["summary"]
+        # a branch but no PR: it shipped some other way (a direct merge); nothing to create, not red
         row = _guard("live")
-        assert row["level"] == "missing" and not row["checks"][0]["can_create"]  # already shipped: a reminder, no button
-        assert "no branch" not in row["summary"]
+        assert row["level"] == "ok" and not row["checks"][0]["can_create"]
+        assert row["checks"][0]["message"] == "No PR found; Timeline says it is live"
+        # no branch or PR with its number anywhere (shipped under another name): left out, never "push a branch"
+        assert _guard("live", branches={}) is None
 
     def test_merged_beats_open_and_rows_sort_worst_first(self):
         assert _guard("live", master=[_found(9, "open"), _found(3, "merged")])["checks"][0]["pr"]["number"] == 3
@@ -595,8 +557,14 @@ class TestPrGuard:
 
 # ---- draft and create a PR ----------------------------------------------
 def pr_runner(calls, branches=("5000-fix",), open_prs=None, other_prs=None, log="Fix the thing\nFix the thing\nAdd a test\n", ai=None,
-              names="", env_diff="", entity_diffs=None):
+              names="", env_diff="", entity_diffs=None, own=None, fork="f0rk", released=None, picked=(), holders=None):
+    """
+    `log` is the subjects in origin/<base>..origin/<head> (shas c0, c1, …); `own` the ones on the branch's own line
+    (default: all); `released` the shas on a stage branch, {"<repo>:origin/<branch>": [sha, …]}; `picked` the shas
+    `git cherry` finds a copy of upstream; `holders` the branches holding a sha, {sha: [branch, …]}.
+    """
     ai = ai or {}
+    shas = [(f"c{i}", subject) for i, subject in enumerate(log.splitlines())]
 
     def run(args, cwd, timeout):
         args = tuple(args)
@@ -610,7 +578,22 @@ def pr_runner(calls, branches=("5000-fix",), open_prs=None, other_prs=None, log=
         if args[:2] == ("git", "fetch"):
             return 0, "", ""
         if args[:2] == ("git", "log"):
-            return 0, log, ""
+            return 0, "".join(f"{sha}\t{subject}\n" for sha, subject in shas), ""
+        if args[:2] == ("git", "for-each-ref"):
+            return 0, "".join(f"origin/{b}\n" for b in (holders or {}).get(args[3], ())) + "origin/HEAD\n", ""
+        if args[:3] == ("git", "rev-list", "--count"):
+            return 0, f"{len(shas)}\n", ""
+        if args[:2] == ("git", "cherry"):
+            return 0, f"{'-' if args[3] in picked else '+'} {args[3]}\n", ""
+        if args[:2] == ("git", "rev-list") and len(args) == 3:  # every commit on a stage branch
+            name = "duell-pos" if cwd.endswith("duell-pos") else "duell-admin"
+            return 0, "".join(f"{sha}\n" for sha in (released or {}).get(f"{name}:{args[2]}", ())), ""
+        if args[:2] == ("git", "rev-list"):
+            return 0, "".join(f"{sha}\n" for sha, subject in shas if own is None or subject in own), ""
+        if args[:2] == ("git", "rev-parse"):
+            return 0, "t1p\n", ""
+        if args[:2] == ("git", "merge-base"):
+            return 0, f"{fork}\n", ""
         if args[:2] == ("git", "diff"):
             if "--name-status" in args:
                 return 0, names, ""
@@ -674,8 +657,26 @@ class TestDraftAndCreate:
         assert draft["body"] == "- #5000 - Fix the thing\n  - Fix the thing\n  - Add a test\n"  # duplicates dropped
         assert draft["source"] == "commits" and draft["branches"] == ["5000-fix"] and draft["head"] == "5000-fix"
         assert draft["existing"] == []
-        assert ("git", "log", "--no-merges", "--format=%s", "origin/qa-release..origin/5000-fix") in calls
+        assert ("git", "log", "--no-merges", "--format=%H%x09%s", "origin/qa-release..origin/5000-fix") in calls
+        assert ("git", "rev-list", "--first-parent", "--no-merges", "origin/5000-fix",
+                "--not", "origin/qa-release", "origin/master", "origin/development") in calls
+        assert ("git", "fetch", "--quiet", "origin", "5000-fix", "qa-release", "master", "development") in calls
         assert not any(c[:2] == ("git", "push") for c in calls)
+
+    def test_draft_keeps_only_the_tickets_commits(self, repo):
+        # The branch was made from the work base, so the range also holds other tickets' commits not promoted yet.
+        log = ("TL #5000 Read the order number\nTL #6325 Added supplier field\nTL #5000 Merged in from a helper branch\n"
+               "Unprefixed work on the branch\nTL #50001 Another ticket\nAdded translations\n")
+        own = {"TL #5000 Read the order number", "Unprefixed work on the branch"}
+        draft = rc.draft_pr(repo, "5000", "qa-release", "Fix", runner=pr_runner([], log=log, own=own))
+        assert draft["body"] == ("- #5000 - Fix\n  - TL #5000 Read the order number\n"
+                                 "  - TL #5000 Merged in from a helper branch\n  - Unprefixed work on the branch\n")
+
+    def test_prod_draft_compares_with_production_and_the_work_base(self, pos):
+        calls = []
+        rc.draft_pr(pos, "5000", "prod-release", "Fix", runner=pr_runner(calls), repo_name=rc.POS)
+        assert ("git", "rev-list", "--first-parent", "--no-merges", "origin/5000-fix",
+                "--not", "origin/prod-release", "origin/v4-release") in calls  # qa-release is where its commits already are
 
     def test_prod_draft_reuses_the_qa_pr_entry(self, repo):
         other = {"merged": [{"number": 9, "title": "QA: 5000", "headRefName": "5000-fix",
@@ -757,7 +758,8 @@ def pr_client(monkeypatch, tmp_path):
     pos_path = tmp_path / "duell-pos"
     (pos_path / ".git").mkdir(parents=True)
     app = dashboard.create_app(user_id=135, base_dir=str(tmp_path), repo_dir=str(tmp_path), release_builder=builder,
-                               work_config=lambda: config, pr_runner=pr_runner(seen["calls"]), pos_dir=str(pos_path))
+                               work_config=lambda: config, pr_runner=pr_runner(seen["calls"]), pos_dir=str(pos_path),
+                               pr_task_lookup=lambda issue: TASK)
     client = TestClient(app, base_url="http://127.0.0.1:8765")
     client.seen = seen
     return client
@@ -765,17 +767,17 @@ def pr_client(monkeypatch, tmp_path):
 
 def test_pr_guard_is_cache_only(pr_client):
     assert pr_client.get("/api/pr-guard").json() == {"guard": None, "generated_at": None}
-    pr_client.post("/api/release", headers={"X-Timeline-Desk": "1"})
+    pr_client.post("/api/pr-guard", headers={"X-Timeline-Desk": "1"})
     body = pr_client.get("/api/pr-guard").json()
     assert body["guard"]["counts"]["missing"] == 1 and body["generated_at"].startswith("2026-10-16")
 
 
-def test_release_build_gets_only_duell_admin_projects_for_the_guard(pr_client, monkeypatch):
+def test_guard_build_gets_only_duell_admin_projects(pr_client, monkeypatch):
     import task_events
     monkeypatch.setattr(task_events, "list_watchlist", lambda base_dir, active_only=False: [{"issue_number": 8001}])
-    pr_client.post("/api/release", headers={"X-Timeline-Desk": "1"})
+    pr_client.post("/api/pr-guard", headers={"X-Timeline-Desk": "1"})
     kwargs = pr_client.seen["builds"][-1]
-    assert "8001" in kwargs["extra_ids"] and kwargs["only_mine"] is True
+    assert "8001" in kwargs["extra_ids"] and set(kwargs) == {"pos_dir", "extra_ids", "project_ok"}
     assert kwargs["project_ok"](16) and kwargs["project_ok"]("16")
     assert not kwargs["project_ok"](77) and not kwargs["project_ok"](None)
 
@@ -810,7 +812,7 @@ class TestAiBody:
         calls = []
         result = rc.ai_pr_body(repo, "5000", "qa-release", "5000-fix", "Fix the thing", claude="/bin/claude", runner=pr_runner(calls))
         assert result["body"] == "- #5000 - Fix the thing\n  - Fixed the thing\n"
-        assert (result["source"], result["commits"], result["sql"], result["warnings"]) == ("ai", 2, 0, [])
+        assert (result["source"], result["commits"], result["sql"], result["warnings"]) == ("ai", 3, 0, [])  # commits, not subjects
         (call,) = [c for c in calls if c[0] == "/bin/claude"]
         assert call[1] == "-p" and call[3:5] == ("--tools", "")  # the prompt first, tools off
         assert "--no-session-persistence" in call and "--strict-mcp-config" in call
@@ -819,6 +821,18 @@ class TestAiBody:
         diffs = [c for c in calls if c[:2] == ("git", "diff")]
         assert [c[2] for c in diffs] == ["--name-status"]  # nothing but the file list: no entity or env file changed
         assert not any(c[:3] == ("gh", "pr", "create") for c in calls)
+
+    def test_only_the_tickets_commits_go_to_claude(self, pos):
+        calls = []
+        log = "TL #5000 Read the order number\nTL #6325 Added supplier field\nAdded translations\n"
+        result = rc.ai_pr_body(pos, "5000", "qa-release", "5000-fix", "Fix", runner=pr_runner(
+            calls, log=log, own={"TL #5000 Read the order number"}), repo_name=rc.POS)
+        prompt = [c for c in calls if c[0].endswith("claude")][0][2]
+        assert result["commits"] == 1 and "- TL #5000 Read the order number" in prompt
+        assert "6325" not in prompt and "translations" not in prompt
+        with pytest.raises(ValueError, match="no #5000 commits that aren't in qa-release"):
+            rc.ai_pr_body(pos, "5000", "qa-release", "5000-fix", "Fix", runner=pr_runner(
+                [], log="TL #6325 Added supplier field\nAdded translations\n", own=set()), repo_name=rc.POS)
 
     def test_answer_is_cleaned(self, repo):
         fenced = "```markdown\n- #5000 - Fix the thing\n  - Fixed the thing\n```\n"
@@ -841,13 +855,176 @@ class TestAiBody:
         assert not any(c[0].endswith("claude") for c in calls)
 
 
+    def test_unknown_scope(self, repo):
+        with pytest.raises(ValueError, match="Unknown description scope"):
+            rc.ai_pr_body(repo, "5000", "master", "5000-fix", "x", runner=pr_runner([]), scope="everything")
+
+
+# ---- the whole ticket: Timeline's task text and every commit of it --------
+def _commit(sha, repo, message, when):
+    return {"message": message, "url": f"https://github.com/Panteon-norway/{repo}/commit/{sha}", "sha": sha, "created_at": when}
+
+
+TASK = {
+    "task_meta": {"title": "Fix the thing", "description": "<p>Customers &amp; admins <b>need</b> it.</p><img src='/storage/x.png'>"},
+    "comments": [{"author": "Kari", "created_at": "01.11.2026 10:00", "description": "Agreed: retry when the cache is down."}],
+    "commits": [  # Timeline's own order is not trusted: sorted by date
+        _commit("c0", "duell-admin", "Fix the thing", "05.10.2026 09:00"),  # one of this PR's (pr_runner's c0)
+        _commit("aaa1111", "duell-admin", '<a href="https://timeline.panteon.no/x">TL #5000</a> Cache clients', "01.10.2026 09:00"),
+        _commit("eee5555", "duell-admin", "TL #5000 Merge branch 'master' into 5000-fix", "02.10.2026 09:00"),
+        _commit("bbb2222", "duell-pos", "TL #5000 Cache clients in the POS", "03.10.2026 09:00"),
+        _commit("ccc3333", "duell-pos", "TL #5000 Show the cache state", "04.10.2026 09:00"),
+        _commit("ddd4444", "duell-web", "TL #5000 Banner", "06.10.2026 09:00"),
+    ],
+}
+RELEASED = {"duell-admin:origin/qa-release": ["aaa1111"], "duell-pos:origin/qa-release": ["bbb2222"]}
+
+
+class TestTaskCommits:
+    def test_every_commit_is_marked_against_the_prs_stage(self, repo, pos):
+        calls = []
+        result = rc.pr_commit_portions(repo, "5000", "qa-release", "5000-fix", runner=pr_runner(calls, released=RELEASED),
+                                       task_lookup=lambda issue: TASK, repo_dirs={rc.POS: pos})
+        assert [(c["sha"], c["repo"], c["state"]) for c in result["commits"]] == [
+            ("aaa1111", "duell-admin", "released"), ("bbb2222", "duell-pos", "released"), ("ccc3333", "duell-pos", "pending"),
+            ("c0", "duell-admin", "this_pr"), ("ddd4444", "duell-web", "unknown"),
+            ("c2", "duell-admin", "this_pr"), ("c1", "duell-admin", "this_pr")]  # this PR's commits Timeline doesn't list
+        assert result["commits"][0]["subject"] == "TL #5000 Cache clients"  # HTML dropped; the merge commit too
+        assert result["counts"] == {"total": 7, "this_pr": 3, "pending": 1, "released": 2, "unknown": 1,
+                                    "repos": {"duell-admin": 4, "duell-pos": 2, "duell-web": 1}}
+        assert result["comments"] == 1 and result["stages"] == {"duell-admin": "qa-release", "duell-pos": "qa-release"}
+        assert result["warnings"] == ["Some commits are in duell-web, which the desk doesn't read, so whether they are released is unknown."]
+        assert result["ahead"] == 3
+        assert ("git", "fetch", "--quiet", "origin", "qa-release", "prod-release") in calls  # duell-pos's, before reading them
+        assert not any(c[0].endswith("claude") for c in calls)
+
+    def test_a_pending_commit_names_the_branches_that_hold_it(self, repo, pos):
+        runner = pr_runner([], released=RELEASED, holders={"ccc3333": ["tr-2213"]})
+        result = rc.pr_commit_portions(repo, "5000", "qa-release", "5000-fix", runner=runner,
+                                       task_lookup=lambda issue: TASK, repo_dirs={rc.POS: pos})
+        pending = [c for c in result["commits"] if c["state"] == "pending"]
+        assert [(c["sha"], c["branches"]) for c in pending] == [("ccc3333", ["tr-2213"])]  # origin/HEAD left out
+        assert all("branches" not in c for c in result["commits"] if c["state"] != "pending")
+
+    def test_a_branch_already_in_the_target_brings_nothing(self, repo):
+        result = rc.pr_commit_portions(repo, "5000", "master", "5000-fix", runner=pr_runner([], log=""),
+                                       task_lookup=lambda issue: TASK)
+        assert result["ahead"] == 0 and result["counts"]["this_pr"] == 0
+
+    def test_a_cherry_pick_on_the_stage_branch_counts_as_released(self, repo, pos):
+        calls = []
+        result = rc.pr_commit_portions(repo, "5000", "qa-release", "5000-fix", runner=pr_runner(calls, released=RELEASED, picked={"ccc3333"}),
+                                       task_lookup=lambda issue: TASK, repo_dirs={rc.POS: pos})
+        assert {c["sha"]: c["state"] for c in result["commits"]}["ccc3333"] == "released"
+        assert ("git", "cherry", "origin/qa-release", "ccc3333", "ccc3333^") in calls  # only for the ones not on it by sha
+        assert not any(c[:2] == ("git", "cherry") and c[3] in ("aaa1111", "bbb2222") for c in calls)
+
+    def test_a_commit_already_on_production_is_released_for_a_qa_pr(self, repo, pos):
+        released = {**RELEASED, "duell-pos:origin/prod-release": ["ccc3333"]}  # went to production without qa-release
+        result = rc.pr_commit_portions(repo, "5000", "qa-release", "5000-fix", runner=pr_runner([], released=released),
+                                       task_lookup=lambda issue: TASK, repo_dirs={rc.POS: pos})
+        assert {c["sha"]: c["state"] for c in result["commits"]}["ccc3333"] == "released"
+
+    def test_a_prod_pr_compares_with_each_repos_production_branch(self, repo, pos):
+        calls = []
+        released = {"duell-admin:origin/master": ["aaa1111"], "duell-pos:origin/qa-release": ["bbb2222", "ccc3333"]}
+        result = rc.pr_commit_portions(repo, "5000", "master", "5000-fix", runner=pr_runner(calls, released=released),
+                                       task_lookup=lambda issue: TASK, repo_dirs={rc.POS: pos})
+        assert result["stages"] == {"duell-admin": "master", "duell-pos": "prod-release"}
+        assert ("git", "rev-list", "origin/master") in calls and ("git", "rev-list", "origin/prod-release") in calls
+        assert ("git", "rev-list", "origin/qa-release") not in calls  # on QA is not released for a PROD PR
+        states = {c["sha"]: c["state"] for c in result["commits"]}
+        assert states["aaa1111"] == "released" and states["bbb2222"] == states["ccc3333"] == "pending"
+
+    def test_an_unreadable_repo_leaves_its_commits_unknown(self, repo, tmp_path):
+        result = rc.pr_commit_portions(repo, "5000", "qa-release", "5000-fix", runner=pr_runner([], released=RELEASED),
+                                       task_lookup=lambda issue: TASK, repo_dirs={rc.POS: str(tmp_path / "missing")})
+        assert {c["sha"]: c["state"] for c in result["commits"] if c["repo"] == "duell-pos"} == {"bbb2222": "unknown", "ccc3333": "unknown"}
+        assert any(w.startswith("Couldn't read duell-pos") for w in result["warnings"])
+
+    def test_without_timeline_only_this_prs_commits_are_known(self, repo):
+        def down(issue):
+            raise PermissionError("Token expired")
+        result = rc.pr_commit_portions(repo, "5000", "qa-release", "5000-fix", runner=pr_runner([]), task_lookup=down)
+        assert result["counts"]["total"] == result["counts"]["this_pr"] == 3 and result["comments"] is None
+        assert result["warnings"] == ["Couldn't read #5000 from Timeline: Token expired"]
+
+
+class TestAiScopes:
+    def run(self, repo, pos, scope, calls, lookup=lambda issue: TASK, **kwargs):
+        result = rc.ai_pr_body(repo, "5000", "qa-release", "5000-fix", "Fix the thing", runner=pr_runner(calls, released=RELEASED, **kwargs),
+                               scope=scope, task_lookup=lookup, repo_dirs={rc.POS: pos})
+        return result, [c for c in calls if c[0].endswith("claude")][0][2]
+
+    def test_full_task_sends_the_task_text_and_every_commit(self, repo, pos):
+        result, prompt = self.run(repo, pos, "full", [])
+        assert (result["scope"], result["commits"], result["comments"]) == ("full", 7, 1)
+        assert result["counts"]["this_pr"] == 3 and result["counts"]["released"] == 2
+        assert "Describe the WHOLE ticket" in prompt and "ONLY what the commits" not in prompt
+        assert "<task_description>\nCustomers & admins need it.\n</task_description>" in prompt  # plain text, no image
+        assert "--- 01.11.2026 10:00, Kari ---\nAgreed: retry when the cache is down." in prompt
+        assert ("All commits of the ticket (6, oldest first, the application in brackets):\n"
+                "- [duell-admin] TL #5000 Cache clients\n- [duell-pos] TL #5000 Cache clients in the POS\n"
+                "- [duell-pos] TL #5000 Show the cache state\n- [duell-admin] Fix the thing\n- [duell-web] TL #5000 Banner\n"
+                "- [duell-admin] Add a test\n") in prompt  # this PR's second "Fix the thing" is the same line
+        assert "Merge branch" not in prompt
+
+    def test_unreleased_only_describes_this_prs_commits(self, repo, pos):
+        result, prompt = self.run(repo, pos, "unreleased", [])
+        assert (result["scope"], result["commits"]) == ("unreleased", 3)
+        assert "ONLY what the commits" in prompt and "1 to 6 bullets" in prompt
+        assert "Commits in this pull request (newest first):\n- Fix the thing\n- Add a test\n" in prompt
+        assert "Customers & admins need it." in prompt  # the task text is background
+        assert "Cache clients" not in prompt and "[duell-pos]" not in prompt
+
+    def test_full_task_needs_timeline(self, repo, pos):
+        def down(issue):
+            raise PermissionError("Token expired")
+        calls = []
+        with pytest.raises(ValueError, match="Full task needs the task from Timeline. Couldn't read #5000 from Timeline: Token expired"):
+            self.run(repo, pos, "full", calls, lookup=down)
+        assert not any(c[0].endswith("claude") for c in calls)
+
+    def test_unreleased_goes_on_without_timeline(self, repo, pos):
+        def down(issue):
+            raise ConnectionError("offline")
+        result, prompt = self.run(repo, pos, "unreleased", [], lookup=down)
+        assert result["warnings"] == ["Couldn't read #5000 from Timeline: offline"] and result["comments"] is None
+        assert "<task_description>" not in prompt
+
+    def test_full_task_works_when_everything_is_released(self, repo, pos):
+        result, prompt = self.run(repo, pos, "full", [], log="")  # nothing left for this PR to bring
+        assert result["commits"] == 5 and result["counts"]["this_pr"] == 0
+
+    def test_long_conversations_lose_their_middle(self):
+        comments = [{"author": "A", "created_at": f"{i:02d}.11.2026", "description": f"comment {i} " + "x" * 3000} for i in range(1, 31)]
+        text = rc.task_context({"task_meta": {"description": "d"}, "comments": comments})
+        assert "(30 comments, oldest first)" in text and "comment 1 " in text and "comment 30 " in text
+        assert "comments left out here) ---" in text and len(text) < rc.CONVERSATION_CHARS + rc.TASK_DESCRIPTION_CHARS + 500
+
+    def test_plain_text(self):
+        assert rc.plain_text("<p>One &amp; two</p><ul><li>a</li><li>b</li></ul>![shot](/x.png)<br>end") == "One & two\n- a\n- b\n\nend"
+
+
 def test_pr_describe_endpoint(pr_client):
     payload = {"issue": "5000", "base": "master", "head": "5000-fix", "title": "Fix the thing"}
     assert pr_client.post("/api/pr/describe", json=payload).status_code == 403
     assert not any(c[0].endswith("claude") for c in pr_client.seen["calls"])
     response = pr_client.post("/api/pr/describe", json=payload, headers={"X-Timeline-Desk": "1"})
     assert response.status_code == 200 and response.json()["body"].startswith("- #5000 - Fix the thing")
+    assert response.json()["scope"] == "unreleased"
+    full = pr_client.post("/api/pr/describe", json={**payload, "scope": "full"}, headers={"X-Timeline-Desk": "1"})
+    assert full.status_code == 200 and full.json()["scope"] == "full" and full.json()["comments"] == 1
+    assert pr_client.post("/api/pr/describe", json={**payload, "scope": "x"}, headers={"X-Timeline-Desk": "1"}).status_code == 400
     assert pr_client.post("/api/pr/describe", json={}, headers={"X-Timeline-Desk": "1"}).status_code == 400
+
+
+def test_pr_commits_endpoint(pr_client):
+    response = pr_client.get("/api/pr/commits", params={"issue": "5000", "base": "qa-release", "head": "5000-fix"})
+    assert response.status_code == 200
+    assert response.json()["counts"]["this_pr"] == 3 and response.json()["comments"] == 1
+    assert pr_client.get("/api/pr/commits", params={"issue": "5000", "base": "qa-release", "head": "other"}).status_code == 400
+    assert not any(c[0].endswith("claude") for c in pr_client.seen["calls"])
 
 
 # ---- environment and database changes of a branch ------------------------
@@ -894,6 +1071,17 @@ class TestBranchChanges:
             ("shared/src/Entity/Admin/Gadget.php", "Admin DB", "A")]  # Product.php: mode change only; controller: not an entity
         assert ("git", "diff", "--name-status", "--no-renames", "origin/master...origin/5000-fix") in calls
         assert not any("Controller" in " ".join(c) for c in calls)  # no other file's diff is read
+
+    def test_branch_changes_start_at_the_fork_point(self, repo):
+        calls = []
+        rc.branch_changes(rc.open_repo(repo, pr_runner(calls, names=NAMES, env_diff=ENV_DIFF)), "qa-release", "5000-fix",
+                          rc.shared_bases(rc.ADMIN, "qa-release"))
+        assert ("git", "merge-base", "origin/5000-fix", "origin/qa-release", "origin/master", "origin/development") in calls
+        assert ("git", "diff", "--name-status", "--no-renames", "f0rk..origin/5000-fix") in calls
+        assert ("git", "diff", "-U0", "f0rk..origin/5000-fix", "--", ".env.dist") in calls
+        calls = []  # the whole branch is already in a shared branch: back to the three-dot diff against the target
+        rc.branch_changes(rc.open_repo(repo, pr_runner(calls, fork="t1p")), "qa-release", "5000-fix", ["qa-release", "master"])
+        assert ("git", "diff", "--name-status", "--no-renames", "origin/qa-release...origin/5000-fix") in calls
 
     def test_sql_part_parsing(self):
         text = "CLIENT: ALTER TABLE orders ADD one_pager_type VARCHAR(50) DEFAULT NULL;\nADMIN: create table gadget (id INT)\n" \

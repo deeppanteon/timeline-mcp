@@ -1,5 +1,6 @@
 """Dashboard data helpers and HTTP layer. No network: the client is monkeypatched."""
 import json
+import time
 from datetime import date, datetime
 
 import pytest
@@ -210,9 +211,12 @@ class TestDashboardHttp:
                           "tags": ["x"], "description": "Body ![](/img/a.png)"},
             "comments": [{"author": "Ann", "created_at": "01.10.2026 10:00", "description": "Hi", "images": []}],
             "commits": [{"id": 7, "author": "Ann", "created_at": "01.10.2026 11:00", "message": "Fix it", "url": "https://github.com/o/r/commit/abcdef1234"}],
+            "changes": [{"id": 8, "kind": "field", "field": "Group", "old": "Q2", "new": "Devops", "author": "Bo",
+                         "photo": None, "created_at": "01.10.2026 12:00"}],
         })
         body = client.get("/api/task/42").json()
         assert body["commits"][0]["message"] == "Fix it"
+        assert body["changes"][0]["field"] == "Group" and body["changes"][0]["new"] == "Devops"
         assert body["title"] == "Hello" and body["comments"][0]["author"] == "Ann"
         assert body["description"] == "Body ![](/img/a.png)"
 
@@ -392,6 +396,15 @@ def test_fetch_project_tasks_support_body(monkeypatch):
                             "deadline_from": "", "deadline_to": ""}
 
 
+def test_fetch_project_tasks_everyone_drops_the_subscriber_filter(monkeypatch):
+    sent = {}
+    monkeypatch.setattr(pc._SESSION, "post", lambda url, headers=None, json=None, timeout=None: sent.update(json=json) or FakeResponse(200, PROJECT_PAYLOAD))
+    pc.fetch_project_tasks(16, {}, 111, tab="DOCS", everyone=True)
+    assert sent["json"] == {"tag_id": 0, "status": "open", "tab_name": "DOCS"}
+    pc.fetch_project_tasks(16, {}, 111, support=True, everyone=True)
+    assert "subscribed_by" not in sent["json"] and sent["json"]["support"] is True and sent["json"]["status"] == "open"
+
+
 def test_fetch_project_tasks_default_tab_is_first(monkeypatch):
     monkeypatch.setattr(pc._SESSION, "post", lambda *a, **k: FakeResponse(200, PROJECT_PAYLOAD))
     assert pc.fetch_project_tasks(16, {}, 111)["tab"] == "Priority"
@@ -406,15 +419,17 @@ def test_fetch_project_tasks_auth_error(monkeypatch):
 def test_project_endpoint_only_serves_configured_projects(monkeypatch, tmp_path):
     monkeypatch.setenv("PANTEON_BEARER_TOKEN", "tok")
     seen = {}
-    monkeypatch.setattr(pc, "fetch_project_tasks", lambda pid, headers, user, code=None, tab=None, support=False: seen.update(
-        pid=pid, code=code, tab=tab, support=support) or {"project_id": pid, "tabs": [], "groups": []})
+    monkeypatch.setattr(pc, "fetch_project_tasks", lambda pid, headers, user, code=None, tab=None, support=False, everyone=False: seen.update(
+        pid=pid, code=code, tab=tab, support=support, everyone=everyone) or {"project_id": pid, "tabs": [], "groups": []})
     config = {"repos": {"15033": {"id": 16, "name": "duell-admin"}}}
     app = dashboard.create_app(user_id=111, base_dir=str(tmp_path), work_config=lambda: config)
     client = TestClient(app, base_url="http://127.0.0.1:8765")
     assert client.get("/api/project/16/tasks?tab=DOCS").status_code == 200
-    assert seen == {"pid": 16, "code": "15033", "tab": "DOCS", "support": False}
+    assert seen == {"pid": 16, "code": "15033", "tab": "DOCS", "support": False, "everyone": False}
     assert client.get("/api/project/16/tasks?support=1").status_code == 200
     assert seen["support"] is True
+    assert client.get("/api/project/16/tasks?tab=DOCS&all=1").status_code == 200
+    assert seen["everyone"] is True and seen["tab"] == "DOCS"
     assert client.get("/api/project/99/tasks").status_code == 404
     assert client.get("/api/project/abc/tasks").status_code == 404
     assert client.get("/api/work/config").json()["projects"] == [{"code": "15033", "id": 16, "name": "duell-admin"}]
@@ -516,6 +531,132 @@ class TestCoverage:
 
         dashboard.run_coverage_scheduler(rebuild, stop, active_hours=None, minutes=0, off_hours_minutes=0)
         assert len(calls) == 2
+
+
+class TestReleases:
+    """GET /api/releases reads the cache only; POST rebuilds through the (faked) builder, guarded by the header."""
+
+    def app(self, tmp_path, builder, cache=None, config=None):
+        config = config or (lambda: {"repos": {}, "git_authors": []})
+        app = dashboard.create_app(user_id=135, base_dir=str(tmp_path), work_config=config, releases_builder=builder,
+                                   releases_cache=cache)
+        return TestClient(app, base_url="http://127.0.0.1:8765")
+
+    def test_get_is_empty_until_built_and_never_runs_the_builder(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("PANTEON_BEARER_TOKEN", "tok")
+        calls = []
+        client = self.app(tmp_path, lambda **kw: calls.append(kw))
+        assert client.get("/api/releases").json() == {"report": None, "step": None, "log": [], "error": None}
+        assert client.post("/api/releases").status_code == 403  # no header: nothing is built
+        assert calls == []
+
+    def test_post_builds_caches_and_links_tickets(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("PANTEON_BEARER_TOKEN", "tok")
+        seen = {}
+
+        def builder(**kw):
+            seen.update(kw)
+            kw["progress"]("Reading the releases of duell-admin from GitHub")
+            return {"releases": [], "tickets": [{"issue": "6110", "timeline": {"project_id": 16}},
+                                                 {"issue": "1", "timeline": None}]}
+
+        config = lambda: {"repos": {"15033": {"id": 16, "name": "duell-admin"}}, "git_authors": []}
+        client = self.app(tmp_path, builder, config=config)
+        response = client.post("/api/releases", headers={"X-Timeline-Desk": "1"})
+        tickets = response.json()["report"]["tickets"]
+        assert response.status_code == 200 and tickets[0]["url"] == f"{pc.BASE_URL}/tasks#/list/15033/edit/6110"
+        assert "url" not in tickets[1]
+        # the other tickets of a note link through the one configured board
+        assert response.json()["report"]["ticket_url"] == f"{pc.BASE_URL}/tasks#/list/15033/edit/{{issue}}"
+        assert callable(seen["status_lookup"]) and callable(seen["subscribed"])  # only your subscribed tickets
+        after = client.get("/api/releases").json()
+        assert after["report"] == response.json()["report"] and after["error"] is None
+        assert [s["text"] for s in after["log"]] == ["Starting", "Reading the releases of duell-admin from GitHub"]
+
+    def test_failure_is_reported_and_keeps_the_old_report(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("PANTEON_BEARER_TOKEN", "tok")
+        cache = dashboard.ReportCache()
+        cache.report = {"releases": [], "tickets": []}
+
+        def builder(**kw):
+            raise ValueError("No Timeline project is set up.")
+
+        client = self.app(tmp_path, builder, cache)
+        response = client.post("/api/releases", headers={"X-Timeline-Desk": "1"})
+        assert response.status_code == 400 and "No Timeline project" in response.json()["error"]
+        after = client.get("/api/releases").json()
+        assert after["report"] == {"releases": [], "tickets": [], "ignored": []} and after["error"] == "No Timeline project is set up."
+
+    def test_ignore_list_applies_on_read_without_a_rebuild(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("PANTEON_BEARER_TOKEN", "tok")
+        guard = {"X-Timeline-Desk": "1"}
+        cache = dashboard.ReportCache()
+        cache.report = {"releases": [{"repo": "duell-pos", "tag": "v2.2.5.3-qa", "mine": ["6110", "5116"]}],
+                        "tickets": [{"issue": "6110", "title": "Omit taxCode", "flags": [{"level": "missing"}]},
+                                    {"issue": "5116", "title": "Staging", "flags": []}]}
+        calls = []
+        client = self.app(tmp_path, lambda **kw: calls.append(kw), cache)
+        assert client.post("/api/releases/ignore", json={"issue": "6110"}).status_code == 403  # no header
+        response = client.post("/api/releases/ignore", json={"issue": "6110", "note": "went live with #5116"}, headers=guard)
+        report = response.json()["report"]
+        assert [t["issue"] for t in report["tickets"]] == ["5116"]
+        assert report["releases"][0]["mine"] == ["5116"]
+        ignored = report["ignored"][0]
+        assert ignored["issue"] == "6110" and ignored["ignored"]["note"] == "went live with #5116"
+        assert ignored["flags"] == [{"level": "missing"}]  # its row stays for the Ignored tab
+        assert client.get("/api/releases").json()["report"]["ignored"][0]["issue"] == "6110"
+        assert [t["issue"] for t in cache.report["tickets"]] == ["6110", "5116"]  # the cached report is not changed
+        assert client.post("/api/releases/ignore", json={"issue": "abc"}, headers=guard).status_code == 400
+        assert client.delete("/api/releases/ignore/6110").status_code == 403
+        back = client.delete("/api/releases/ignore/6110", headers=guard).json()["report"]
+        assert back["ignored"] == [] and [t["issue"] for t in back["tickets"]] == ["6110", "5116"]
+        assert client.delete("/api/releases/ignore/6110", headers=guard).status_code == 404
+        assert calls == []  # nothing was rebuilt
+
+
+def test_release_note_links_need_exactly_one_board():
+    one = {"repos": {"15033": {"id": 16, "name": "duell-admin"}, "9": {"name": "no id"}}}
+    two = {"repos": {"15033": {"id": 16, "name": "duell-admin"}, "200": {"id": 20, "name": "duell-pos"}}}
+    assert dashboard.default_ticket_url(one) == f"{pc.BASE_URL}/tasks#/list/15033/edit/{{issue}}"
+    assert dashboard.default_ticket_url(two) is None and dashboard.default_ticket_url({}) is None
+
+
+def test_a_release_notes_caller_that_waited_gets_the_rebuild_it_waited_for():
+    import threading
+
+    cache = dashboard.ReportCache()
+    calls = []
+    out = {}
+    cache.lock.acquire()  # another rebuild is running
+    waiter = threading.Thread(target=lambda: out.update(report=dashboard.run_release_notes(
+        cache, lambda **kw: calls.append(kw) or {"tickets": []}, {})))
+    waiter.start()
+    time.sleep(0.05)
+    cache.report, cache.finished_at = {"tickets": [], "fresh": True}, time.time()
+    cache.lock.release()
+    waiter.join(2)
+    assert out["report"] == {"tickets": [], "fresh": True} and calls == []  # not built a second time
+    dashboard.run_release_notes(cache, lambda **kw: calls.append(kw) or {"tickets": []}, {})
+    assert len(calls) == 1  # a later caller does rebuild
+
+
+def test_a_coverage_caller_that_waited_gets_the_rebuild_it_waited_for():
+    import threading
+
+    cache = dashboard.CoverageCache()
+    calls = []
+    out = {}
+    cache.lock.acquire()  # the startup check is running
+    waiter = threading.Thread(target=lambda: out.update(report=dashboard.run_coverage(
+        cache, lambda **kw: calls.append(kw) or {"tickets": []}, {}, None)))
+    waiter.start()
+    time.sleep(0.05)
+    cache.report, cache.finished_at = {"tickets": [], "fresh": True}, time.time()
+    cache.lock.release()
+    waiter.join(2)
+    assert out["report"] == {"tickets": [], "fresh": True} and calls == []  # not built a second time
+    dashboard.run_coverage(cache, lambda **kw: calls.append(kw) or {"tickets": []}, {}, None)
+    assert len(calls) == 1  # a later caller does rebuild
 
 
 def test_config_reads_git_authors(tmp_path):

@@ -566,7 +566,7 @@ def absolutize_markdown_images(description: str) -> str:
 
 def parse_commits(timeline_items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """The commits linked to a task (timeline items with a `task_commit`), oldest first:
-    {"id", "author", "created_at", "message", "url"}."""
+    {"id", "author", "created_at", "message", "url", "sha"}."""
     commits: List[Dict[str, Any]] = []
     for item in timeline_items:
         commit = item.get("task_commit") if isinstance(item, dict) else None
@@ -580,8 +580,38 @@ def parse_commits(timeline_items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             "created_at": item.get("created_at") or "",
             "message": (commit.get("description") or "").strip(),
             "url": commit.get("commit_url") or None,
+            "sha": commit.get("commit_sha") or None,
         })
     return commits
+
+
+def parse_changes(timeline_items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The field changes of a task (status, group, tab, deadline, … : every timeline item that is
+    not a comment or a commit), oldest first, as Timeline shows them between the comments:
+    {"id", "kind" ("status" or "field"), "field", "old", "new", "author", "photo", "created_at"}."""
+    changes: List[Dict[str, Any]] = []
+    for item in timeline_items:
+        if not isinstance(item, dict) or item.get("task_comment") or item.get("task_commit"):
+            continue
+        field = str(item.get("field_name") or "").strip()
+        if field in ("Comment Added", "Commit Added"):
+            continue
+        if item.get("checklist_title"):
+            field = f"{field or 'Checklist'}: {item['checklist_title']}"
+        employee = item.get("employee") if isinstance(item.get("employee"), dict) else {}
+        photo = employee.get("photo")
+        old, new = item.get("original_value"), item.get("updated_value")
+        changes.append({
+            "id": item.get("id") if isinstance(item.get("id"), int) else None,
+            "kind": "status" if field == "Status" else "field",
+            "field": field or "Change",
+            "old": None if old is None else str(old),
+            "new": None if new is None else str(new),
+            "author": employee.get("name") or item.get("employee_name") or "Unknown",
+            "photo": photo if isinstance(photo, str) else None,
+            "created_at": item.get("created_at") or "",
+        })
+    return changes
 
 
 def parse_conversation_comments(timeline_items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1310,6 +1340,32 @@ def _open_planner_db(base_dir: Optional[str], create: bool) -> Optional[sqlite3.
             conn.execute("ALTER TABLE jira_cards ADD COLUMN pr_created INTEGER NOT NULL DEFAULT 0")
         conn.execute("PRAGMA user_version = 14")
         conn.commit()
+    if conn.execute("PRAGMA user_version").fetchone()[0] < 15:
+        # Release coverage stored other tickets' commits for branches started from master (only the work base was
+        # subtracted). Stored commits are kept even when no longer found, so they are cleared; the next check
+        # stores each ticket's own commits again.
+        conn.execute("DELETE FROM coverage_commits")
+        conn.execute("PRAGMA user_version = 15")
+        conn.commit()
+    if conn.execute("PRAGMA user_version").fetchone()[0] < 16:
+        # The order of the cards in each Jira board column (0 = top), so a card stays where it was dropped.
+        # Existing cards keep the order they were shown in (when they were added).
+        if not conn.execute("SELECT 1 FROM pragma_table_info('jira_cards') WHERE name = 'position'").fetchone():
+            conn.execute("ALTER TABLE jira_cards ADD COLUMN position INTEGER NOT NULL DEFAULT 0")
+        counts: Dict[str, int] = {}
+        for issue, status in conn.execute("SELECT issue_number, status FROM jira_cards ORDER BY added_at, issue_number").fetchall():
+            conn.execute("UPDATE jira_cards SET position = ? WHERE issue_number = ?", (counts.get(status, 0), issue))
+            counts[status] = counts.get(status, 0) + 1
+        conn.execute("PRAGMA user_version = 16")
+        conn.commit()
+    if conn.execute("PRAGMA user_version").fetchone()[0] < 17:
+        # Tickets you took off the Releases page by hand (a mismatch that is not one): kept out of its Mismatches
+        # and My tickets until you bring them back. The title is kept so the list reads even when the report has
+        # no row for the ticket any more.
+        conn.execute("CREATE TABLE IF NOT EXISTS release_ignored (issue_number TEXT PRIMARY KEY, title TEXT, "
+                     "note TEXT, ignored_at TEXT NOT NULL)")
+        conn.execute("PRAGMA user_version = 17")
+        conn.commit()
     return conn
 
 
@@ -1757,6 +1813,7 @@ def fetch_project_tasks(
     tab: Optional[str] = None,
     today: Optional[date] = None,
     support: bool = False,
+    everyone: bool = False,
 ) -> Dict[str, Any]:
     """
     The user's open tasks in one project, as Timeline lists them: tabs (with
@@ -1765,11 +1822,15 @@ def fetch_project_tasks(
     task URLs. Without `tab` Timeline answers with its first tab. With `support`
     the project's Support tab is asked for instead (Timeline's own request for
     it carries `support: true` and `tab_name: "Support"`; `tab` is ignored).
+    With `everyone` the `subscribed_by` filter is left out, so the tab holds
+    every open task, also those the user is not subscribed to (and the tab
+    counts are of all tasks too).
     Read-only, although the endpoint itself is a POST.
     {"project_id", "tab", "tabs": [{"name", "count"}], "groups": [{"name", "tasks"}]}
     """
     project_id = int(project_id)
-    body: Dict[str, Any] = {"subscribed_by": resolve_user_id(user_id), "tag_id": 0, "status": "open"}
+    body: Dict[str, Any] = {} if everyone else {"subscribed_by": resolve_user_id(user_id)}
+    body.update({"tag_id": 0, "status": "open"})
     if support:
         body.update({"support": True, "tab_name": "Support", "deadline_from": "", "deadline_to": ""})
     elif tab:
@@ -1896,7 +1957,7 @@ def fetch_task_data(
     Runs the full read pipeline for a single task — resolve the issue id, call the
     two Panteon APIs, and parse the results — and returns the parsed pieces:
 
-        {"issue_id", "task_id", "task_meta", "comments", "commits"}
+        {"issue_id", "task_id", "task_meta", "comments", "commits", "changes"}
 
     This is the shared orchestration used by both the MCP tool and the CLI. It is
     synchronous and performs blocking network I/O, so async callers should offload
@@ -1917,6 +1978,7 @@ def fetch_task_data(
         "task_meta": task_meta,
         "comments": comments,
         "commits": commits,
+        "changes": parse_changes(timeline_items),
     }
 
 

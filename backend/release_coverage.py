@@ -21,9 +21,10 @@ A ticket Timeline reports as closed is left out completely: its stored commits a
 Commits seen are stored in the planner SQLite file (`coverage_commits`) with when each was first and last on QA and
 on production, so a commit that was there and is gone (qa-release reset or rebuilt) shows as dropped, not just missing.
 
-A commit belongs to a ticket when it is on a branch whose name carries the
-ticket number (its own commits only, see `branch_commits`) or when its message
-names the ticket (`TL #4542`) on any remote branch. "Released" is git
+A commit belongs to a ticket when it is one of the own commits of a branch whose
+name carries the ticket number (not yet merged: `branch_commits`; already merged
+into qa-release, production or the work base: `merged_commits`) or when its
+message names the ticket (`TL #4542`) on any remote branch. "Released" is git
 ancestry: the commit is reachable from `origin/qa-release` or from the
 production branch. Teams merge by PR merge commits or directly, never by
 squash, so no PR data is needed; `git cherry` only covers the odd cherry-pick.
@@ -31,7 +32,7 @@ squash, so no PR data is needed; `git cherry` only covers the odd cherry-pick.
 import datetime as dt
 import re
 import sqlite3
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
 import panteon_client as pc
 from release_check import (
@@ -42,6 +43,9 @@ from release_check import (
     _open,
     _Repo,
     _subprocess_runner,
+    message_regex,
+    patch_equivalent,
+    shared_bases,
     task_id_from_branch,
 )
 
@@ -66,11 +70,6 @@ def work_base(repo_name: str) -> str:
 
 def _ref(name: str) -> str:
     return f"origin/{name}"
-
-
-def message_regex(issue_id: str) -> str:
-    """ERE for a commit message naming the ticket: the number, not part of a longer number."""
-    return rf"(^|[^0-9]){re.escape(str(issue_id))}([^0-9]|$)"
 
 
 def parse_commits(out: str) -> List[Dict[str, Any]]:
@@ -101,14 +100,80 @@ def ticket_branches(repo: _Repo, issue_id: str) -> List[str]:
     return sorted(names)
 
 
-def branch_commits(repo: _Repo, branch: str, base: str) -> List[Dict[str, Any]]:
+def base_branches(repo_name: str) -> List[str]:
+    """The long-lived branches a ticket branch can start from and is merged into: qa-release, production, work base."""
+    return shared_bases(repo_name, QA_BRANCH)
+
+
+def branch_commits(repo: _Repo, branch: str, bases: Union[str, Sequence[str]]) -> List[Dict[str, Any]]:
     """
-    A branch's own commits: its first-parent line, no merges, minus what the work base already has. First-parent
-    keeps a merge of qa-release *into* the branch from pulling other people's commits in. If the base ref is
-    missing the branch cannot be told apart from its history, so that is an error, not an empty list.
+    A branch's own commits that are not merged yet: its first-parent line, no merges, minus everything on `bases`.
+    Every long-lived branch is subtracted, not only the work base, because a branch can start from any of them
+    (duell-admin branches start from master): against the work base alone each master commit since the work base
+    was last updated counted as the ticket's. First-parent keeps a merge of qa-release *into* the branch from
+    pulling other people's commits in. A missing base ref is an error, not an empty list.
     """
-    out = repo.run("git", "log", "--first-parent", "--no-merges", f"--format={_FIELDS}", _ref(branch), "--not", _ref(base))
+    bases = [bases] if isinstance(bases, str) else list(bases)
+    out = repo.run("git", "log", "--first-parent", "--no-merges", f"--format={_FIELDS}", _ref(branch),
+                   "--not", *[_ref(b) for b in bases])
     return parse_commits(out)
+
+
+_MERGED_BRANCH = re.compile(r"^Merge (?:pull request #\d+ from [^/\s]+/(\S+)|(?:remote-tracking )?branch '([^']+)')")
+
+
+def merged_branch_name(subject: str) -> Optional[str]:
+    """The branch a merge commit merged, from git's and GitHub's merge messages (`origin/` dropped), or None."""
+    m = _MERGED_BRANCH.match(subject or "")
+    if not m:
+        return None
+    name = m.group(1) or m.group(2)
+    return name[len("origin/"):] if name.startswith("origin/") else name
+
+
+def ticket_merges(repo: _Repo, repo_name: str) -> Dict[str, List[Tuple[str, str, str]]]:
+    """
+    {ticket: [(branch, before, merged)]} for every merge of a ticket branch in the history of the long-lived
+    branches, read once per repo: `before` is the first parent (the target as it was), `merged` the second (the
+    ticket branch's tip then). This is how an already merged branch's own commits are still known.
+    """
+    bases = base_branches(repo_name)
+    out = repo.run("git", "log", "--merges", "--format=%H %P%x1f%s", *[_ref(b) for b in bases], timeout=120)
+    found: Dict[str, List[Tuple[str, str, str]]] = {}
+    for line in out.splitlines():
+        shas, _, subject = line.partition("\x1f")
+        parents = shas.split()[1:]
+        name = merged_branch_name(subject)
+        if len(parents) < 2 or not name or name in SYNC_BRANCHES or name in bases:
+            continue
+        issue = task_id_from_branch(name)
+        if issue:
+            found.setdefault(issue, []).append((name, parents[0], parents[1]))
+    return found
+
+
+def _contains(repo: _Repo, ref: str, sha: str, cache: Dict[Tuple[str, str], bool]) -> bool:
+    """`sha` is an ancestor of (or equal to) `ref`; one `git merge-base` per pair, cached for the run."""
+    if (ref, sha) not in cache:
+        cache[(ref, sha)] = repo.run("git", "merge-base", ref, sha).strip() == sha
+    return cache[(ref, sha)]
+
+
+def merged_commits(repo: _Repo, repo_name: str, merges: List[Tuple[str, str, str]]) -> List[Tuple[str, Dict[str, Any]]]:
+    """
+    [(branch, commit)] the merges of one ticket's branches brought: each merged tip's first-parent line, no merges,
+    minus the target as it was. A branch made from master and merged into qa-release before qa-release had every
+    master commit would still bring those along, so each merge also subtracts every state that does not hold its
+    tip yet: the targets of the ticket's other merges and the long-lived branches it never reached.
+    """
+    cache: Dict[Tuple[str, str], bool] = {}
+    others = [before for _, before, _ in merges] + [_ref(b) for b in base_branches(repo_name)]
+    found = []
+    for branch, before, merged in merges:
+        exclude = [before] + [r for r in dict.fromkeys(others) if r != before and not _contains(repo, r, merged, cache)]
+        out = repo.run("git", "log", "--first-parent", "--no-merges", f"--format={_FIELDS}", merged, "--not", *exclude)
+        found += [(branch, c) for c in parse_commits(out)]
+    return found
 
 
 def message_commits(repo: _Repo, issue_id: str) -> List[Dict[str, Any]]:
@@ -125,15 +190,6 @@ def release_sets(repo: _Repo, repo_name: str) -> Dict[str, Set[str]]:
         "qa": set(repo.run("git", "rev-list", _ref(QA_BRANCH), timeout=90).split()),
         "prod": set(repo.run("git", "rev-list", _ref(prod_branch(repo_name)), timeout=90).split()),
     }
-
-
-def patch_equivalent(repo: _Repo, target: str, sha: str) -> bool:
-    """A cherry-pick of the commit is on `target` (same patch, other sha). False for a root commit or on error."""
-    try:
-        out = repo.run("git", "cherry", _ref(target), sha, f"{sha}^", timeout=60)
-    except ReleaseCheckError:
-        return False
-    return any(line.startswith("- ") for line in out.splitlines())
 
 
 def coverage_state(total: int, on_qa: int, on_prod: int, dropped: bool = False) -> str:
@@ -185,14 +241,22 @@ def summarize(issue_id: str, repo_name: str, branches: List[str], commits: List[
     }
 
 
-def ticket_coverage(repo: _Repo, repo_name: str, issue_id: str, sets: Dict[str, Set[str]]) -> Dict[str, Any]:
-    """One ticket in one repo: its commits, which are on QA and production, and a state."""
+def ticket_coverage(repo: _Repo, repo_name: str, issue_id: str, sets: Dict[str, Set[str]],
+                    merges: Optional[Dict[str, List[Tuple[str, str, str]]]] = None) -> Dict[str, Any]:
+    """
+    One ticket in one repo: its commits, which are on QA and production, and a state. `merges` is `ticket_merges`
+    (read once per repo by the caller; read here when not given).
+    """
     issue_id = str(issue_id)
     branches = ticket_branches(repo, issue_id)
+    if merges is None:
+        merges = ticket_merges(repo, repo_name)
     found: Dict[str, Dict[str, Any]] = {}
     for branch in branches:
-        for commit in branch_commits(repo, branch, work_base(repo_name)):
+        for commit in branch_commits(repo, branch, base_branches(repo_name)):
             found[commit["sha"]] = dict(commit, branch=branch)
+    for branch, commit in merged_commits(repo, repo_name, merges.get(issue_id, [])):
+        found.setdefault(commit["sha"], dict(commit, branch=branch))
     for commit in message_commits(repo, issue_id):
         found.setdefault(commit["sha"], dict(commit, branch=None))
 
@@ -261,9 +325,10 @@ def repo_coverage(repo: _Repo, repo_name: str, issues: Iterable[str],
                   sets: Optional[Dict[str, Set[str]]] = None) -> Dict[str, Dict[str, Any]]:
     """{issue: ticket_coverage} for the tickets that have commits in this repo; the rest are left out."""
     sets = sets or release_sets(repo, repo_name)
+    merges = ticket_merges(repo, repo_name)
     rows = {}
     for issue in dict.fromkeys(str(i) for i in issues):
-        row = ticket_coverage(repo, repo_name, issue, sets)
+        row = ticket_coverage(repo, repo_name, issue, sets, merges)
         if row["total"]:
             rows[issue] = row
     return rows

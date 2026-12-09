@@ -61,6 +61,46 @@ class TestStore:
         with pytest.raises(ValueError):
             jb.move_card(5, "Done", base, NOW, pr_created=True)
 
+    def test_a_drop_puts_the_card_where_it_was_dropped(self, tmp_path):
+        base = str(tmp_path)
+        column = lambda status: [c["issue_number"] for c in jb.list_cards(base) if c["status"] == status]
+        for i in (1, 2, 3):
+            jb.add_card(i, f"Task {i}", "To Do", base, NOW)
+        jb.add_cards([{"issue_number": 4, "title": "Task 4"}, {"issue_number": 5, "title": "Task 5"}], "In Dev", base, NOW)
+        assert column("To Do") == ["1", "2", "3"] and column("In Dev") == ["4", "5"]  # added at the bottom
+        jb.move_card(1, "In Dev", base, NOW, before="5")  # between two cards of another column
+        assert column("To Do") == ["2", "3"] and column("In Dev") == ["4", "1", "5"]
+        jb.move_card(3, "To Do", base, NOW, before="2")  # within its own column: nothing for the bot
+        assert column("To Do") == ["3", "2"]
+        jb.move_card(3, "To Do", base, NOW, before=None)  # to the bottom
+        assert column("To Do") == ["2", "3"]
+        jb.move_card(2, "In Dev", base, NOW)  # a status change without a place goes to the bottom
+        assert column("In Dev") == ["4", "1", "5", "2"]
+        jb.move_card(5, "In Dev", base, NOW)  # and keeps its place in its own column
+        assert column("In Dev") == ["4", "1", "5", "2"]
+        jb.move_card(4, "In Dev", base, NOW, before="3")  # a card that isn't in the column: the bottom
+        assert column("In Dev") == ["1", "5", "2", "4"]
+        assert [e["to_status"] for e in jb.pending_updates(base)][5:] == ["In Dev", "In Dev"]  # only the two moves
+        jb.add_card(6, "Task 6", "In Dev", base, NOW)
+        assert column("In Dev")[-1] == "6"
+        with pytest.raises(ValueError):
+            jb.move_card(4, "In Dev", base, NOW, before="abc")
+
+    def test_existing_cards_keep_their_order_when_positions_arrive(self, tmp_path):
+        base = str(tmp_path)
+        jb.add_card(7, "Task 7", "To Do", base, datetime(2026, 10, 2))
+        jb.add_card(5, "Task 5", "To Do", base, datetime(2026, 10, 1))
+        jb.add_card(6, "Task 6", "In Dev", base, datetime(2026, 10, 3))
+        conn = pc._open_planner_db(base, create=False)
+        conn.execute("UPDATE jira_cards SET position = 0")  # as before schema 16
+        conn.execute("PRAGMA user_version = 15")
+        conn.commit()
+        conn.close()
+        assert [c["issue_number"] for c in jb.list_cards(base)] == ["5", "6", "7"]  # reopening numbers each column
+        conn = pc._open_planner_db(base, create=False)
+        assert dict(conn.execute("SELECT issue_number, position FROM jira_cards")) == {"5": 0, "7": 1, "6": 0}
+        conn.close()
+
     def test_move_unknown_card_or_status(self, tmp_path):
         with pytest.raises(LookupError):
             jb.move_card(5, "Done", str(tmp_path), NOW)
@@ -246,6 +286,14 @@ class TestDashboard:
         assert client.post("/api/jira/cards/6/move", json={"status": "Done"}, headers=self.G).status_code == 404
         assert client.post("/api/jira/cards/5/move", json={"status": "Nope"}, headers=self.G).status_code == 400
 
+    def test_move_places_the_card_before_the_one_it_was_dropped_on(self, client):
+        client.post("/api/jira/cards", json={"issues": ["5", "6", "7"], "status": "To Do"}, headers=self.G)
+        assert client.post("/api/jira/cards/7/move", json={"status": "To Do", "before": "6"}, headers=self.G).status_code == 200
+        assert [c["issue_number"] for c in client.get("/api/jira/board").json()["cards"]] == ["5", "7", "6"]
+        client.post("/api/jira/cards/5/move", json={"status": "To Do", "before": None}, headers=self.G)
+        assert [c["issue_number"] for c in client.get("/api/jira/board").json()["cards"]] == ["7", "6", "5"]
+        assert client.post("/api/jira/cards/5/move", json={"status": "To Do", "before": "x"}, headers=self.G).status_code == 400
+
     def test_remove(self, client):
         client.post("/api/jira/cards", json={"issue": "5", "status": "To Do"}, headers=self.G)
         assert client.delete("/api/jira/cards/5", headers=self.G).json()["card"]["issue_number"] == "5"
@@ -276,6 +324,7 @@ def test_task_overview_collects_status_details_and_newest_events(monkeypatch):
     assert len(out["description"]) == 2000  # the description is shown whole
     assert [c["author"] for c in out["comments"]] == ["Cy"] and len(out["comments"][0]["description"]) == 900  # not clipped
     assert [c["url"] for c in out["commits"]] == ["https://github.com/o/r/commit/abcdef1"]
+    assert [(c["field"], c["old"], c["new"]) for c in out["changes"]] == [("Status", "a", "b")]
     assert out["project_id"] == 1 and out["task_id"] == 7
 
 

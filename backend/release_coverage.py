@@ -561,6 +561,27 @@ def hidden_counts(base_dir: Optional[str] = None) -> Dict[str, int]:
     return {"closed": len(closed_issues(base_dir)), "retired": len(retired_issues(base_dir))}
 
 
+def apply_ignored(report: Optional[Dict[str, Any]], ignored: Dict[str, Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """
+    The report as the Coverage page shows it, with its own ignore list (`release_notes.ignored_tickets(…,
+    page="coverage")`): ignored tickets leave `tickets` (so every group, tile and Next release chip) and are listed
+    in `ignored`, newest first, each with its row and `ignored` (title, note, ignored_at). One the report has no row
+    for (closed, retired or no longer subscribed) gets a bare row with `absent`, so it can still be brought back.
+    The build still checks them, and the cached report itself is not changed.
+    """
+    if report is None:
+        return None
+    rows = {t["issue"]: t for t in report.get("tickets", [])}
+    out = dict(report)
+    out["tickets"] = [t for t in report.get("tickets", []) if t["issue"] not in ignored]
+    out["ignored"] = [
+        {**(rows.get(issue) or {"issue": issue, "title": entry["title"], "state": "n/a", "repos": {}, "flags": [], "absent": True}),
+         "ignored": entry}
+        for issue, entry in sorted(ignored.items(), key=lambda kv: (kv[1]["ignored_at"], int(kv[0])), reverse=True)
+    ]
+    return out
+
+
 # ---- Timeline cross-check --------------------------------------------------
 _QA_STAGES = ("in qa", "qa blocked", "qa approved")
 
@@ -569,17 +590,38 @@ def _plural(n: int, word: str = "commit") -> str:
     return f"{n} {word}{'' if n == 1 else 's'}"
 
 
-def timeline_flags(ticket: Dict[str, Any], status: Dict[str, Any]) -> List[Dict[str, str]]:
+def _local_day(now: Optional[dt.datetime]) -> dt.date:
+    """The local day of `now` (the Roadmap's dates are local days); a naive `now` is taken as it is."""
+    if now is None:
+        return dt.date.today()
+    return now.astimezone().date() if now.tzinfo else now.date()
+
+
+def timeline_flags(ticket: Dict[str, Any], status: Dict[str, Any], today: Optional[dt.date] = None) -> List[Dict[str, str]]:
     """
     Where Timeline and the code disagree, as [{key, level, text}] (level `missing` = red, `warn` = amber). Only
-    reports; nothing is changed. `status` is a get_task_statuses row. Commits are counted over all repos.
+    reports; nothing is changed. `status` is a get_task_statuses row. Commits are counted over all repos. With a
+    release date on Timeline's Roadmap: the date passed with commits not on production (`release_date_passed`, red),
+    or it is near (pc.RELEASE_SOON_DAYS) with commits not on QA while Timeline is still before QA
+    (`release_soon_not_on_qa`, amber; in a QA stage `qa_not_on_qa` already says so). QA approved and not on production
+    is expected while the release date is today or later, so `approved_not_on_prod` waits for the date.
     """
     if not status or status.get("error"):
         return []
     stage, code_state = status.get("release_state"), ticket["state"]
     prod_gap = sum(len(r["missing_prod"]) for r in ticket["repos"].values())
     qa_gap = sum(len(r["missing_qa"]) for r in ticket["repos"].values())
+    plan = pc.planned_release(status, code_state == "shipped", today or dt.date.today())
+    when = dt.date.fromisoformat(plan["date"]).strftime("%d.%m.%Y") if plan else ""
+    late = bool(plan and plan["state"] == "late" and prod_gap)
     flags = []
+    if late:
+        flags.append({"key": "release_date_passed", "level": "missing",
+                      "text": f"Planned for production on {when} (Timeline's Roadmap), but {_plural(prod_gap)} not on production."})
+    if plan and plan["soon"] and qa_gap and stage == "before qa":
+        until = "today" if plan["days"] == 0 else "tomorrow" if plan["days"] == 1 else f"in {plan['days']} days"
+        flags.append({"key": "release_soon_not_on_qa", "level": "warn",
+                      "text": f"Planned for production on {when} ({until}), but {_plural(qa_gap)} not on QA yet."})
     if stage == "live":
         if prod_gap:
             flags.append({"key": "live_not_on_prod", "level": "missing",
@@ -589,7 +631,8 @@ def timeline_flags(ticket: Dict[str, Any], status: Dict[str, Any]) -> List[Dict[
             flags.append({"key": "stage_behind", "level": "warn",
                           "text": "Every commit is already on " + ("production" if code_state == "shipped" else "QA")
                           + ", but Timeline is still before QA."})
-        if stage == "qa approved" and prod_gap:
+        scheduled = bool(plan and plan["days"] >= 0)  # it goes out on its release date: not on production yet is expected
+        if stage == "qa approved" and prod_gap and not late and not scheduled:  # a passed date already said it, louder
             flags.append({"key": "approved_not_on_prod", "level": "warn",
                           "text": f"Timeline says QA approved, but {_plural(prod_gap)} not on production yet."})
         if stage in _QA_STAGES and qa_gap:
@@ -622,7 +665,8 @@ def lookup_ids(tickets: List[Dict[str, Any]], now: Optional[dt.datetime] = None,
 def attach_timeline(report: Dict[str, Any], status_lookup: Optional[Any], now: Optional[dt.datetime] = None,
                     days: int = STATUS_DAYS) -> Dict[str, Any]:
     """
-    Adds `title`, `timeline` ({release_state, task_status, stage_status, project_id}), `flags`, and `section` to each ticket from one
+    Adds `title`, `timeline` ({release_state, task_status, stage_status, project_id, stages, release_date}), `plan`
+    (pc.planned_release: the release date on Timeline's Roadmap, or None), `flags`, and `section` to each ticket from one
     `status_lookup(ids)` call. Tickets Timeline reports closed are taken out of the report and listed in `closed`.
     If Timeline cannot be reached the git report stays as it is, with `timeline_error` set.
     """
@@ -639,13 +683,15 @@ def attach_timeline(report: Dict[str, Any], status_lookup: Optional[Any], now: O
     closed = {i for i, r in rows.items() if not r.get("error") and r.get("task_status") == "closed"}
     report["tickets"] = [t for t in report["tickets"] if t["issue"] not in closed]
     report["closed"] = sorted(closed, key=int)
+    today = _local_day(now)
     for t in report["tickets"]:
         row = rows.get(t["issue"])
         if not row or row.get("error"):
             continue
         t["title"] = row.get("title") or ""
-        t["timeline"] = {k: row.get(k) for k in ("release_state", "task_status", "stage_status", "project_id", "stages")}
-        t["flags"] = timeline_flags(t, row)
+        t["timeline"] = {k: row.get(k) for k in ("release_state", "task_status", "stage_status", "project_id", "stages", "release_date")}
+        t["plan"] = pc.planned_release(row, t["state"] == "shipped", today)
+        t["flags"] = timeline_flags(t, row, today)
     for t in report["tickets"]:
         classify(t)
     return report
@@ -750,14 +796,18 @@ def build_coverage(
     if status_lookup:
         step("Checking Timeline status")
     attach_timeline(report, status_lookup, now)
-    step("Saving the results and hiding finished tickets")
-    mark_closed(base_dir, report["closed"], now)
-    # Hidden at the later of the ticket's own newest commit and your newest discovered one, so a commit that
-    # discovery sees but the ticket check does not list cannot bring the ticket back on every check.
-    old_shipped = {i: _later(last, dates.get(i)) for i, last in retire_candidates(report["tickets"], now).items()}
-    report["tickets"] = [t for t in report["tickets"] if t["issue"] not in old_shipped]
-    report["retired"] = sorted(old_shipped, key=int)
-    mark_retired(base_dir, old_shipped, now)
+    if report.get("timeline_error"):
+        # Timeline could not be read: do not hide/retire tickets or persist assumptions from an incomplete check.
+        report["retired"] = []
+    else:
+        step("Saving the results and hiding finished tickets")
+        mark_closed(base_dir, report["closed"], now)
+        # Hidden at the later of the ticket's own newest commit and your newest discovered one, so a commit that
+        # discovery sees but the ticket check does not list cannot bring the ticket back on every check.
+        old_shipped = {i: _later(last, dates.get(i)) for i, last in retire_candidates(report["tickets"], now).items()}
+        report["tickets"] = [t for t in report["tickets"] if t["issue"] not in old_shipped]
+        report["retired"] = sorted(old_shipped, key=int)
+        mark_retired(base_dir, old_shipped, now)
     report.update(generated_at=_now_iso(now), authors=sorted(used), checks=last_checks(base_dir),
                   hidden=hidden_counts(base_dir), subscribed_only=mine is not None)
     return report

@@ -6,7 +6,8 @@ duell-pos: does each of your tickets have the pull request its Timeline stage ne
 The report is read-only: it runs `git fetch`, `git log`, `git rev-list`,
 `git ls-remote` and `gh pr list` with fixed argument lists (no shell), and never
 merges, pushes, comments or creates releases. The one write is `create_pr` (`gh pr
-create`), which the dashboard only calls after you confirmed the title, base,
+create`, with the repository's existing QA or PROD label; labels are never
+created), which the dashboard only calls after you confirmed the title, base,
 branch and description. It never pushes: the branch has to be on origin already.
 
 `ai_pr_body` is the other outside call: it runs `claude -p` with every tool
@@ -287,6 +288,28 @@ def _best_pr(prs: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """A merged PR beats an open one; among equals the newest number."""
     ranked = sorted(prs, key=lambda p: (p["state"] == "merged", p.get("number") or 0), reverse=True)
     return ranked[0] if ranked else None
+
+
+def ticket_prs(ids: Sequence[str], facts: Dict[str, Optional[Dict[str, Any]]]) -> Dict[str, Dict[str, Dict[str, Any]]]:
+    """
+    Each ticket's pull requests and branches per repository, whatever its stage (the guard keeps only what its
+    rules have something to say about): {issue_id: {repo: {"prs": {base: best PR or None}, "branch": bool or None}}}.
+    `branch` None = the branches could not be listed. A repository that could not be read is left out. Reads only
+    the facts the guard already gathered: no extra calls.
+    """
+    out: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    for issue_id in ids:
+        per_repo: Dict[str, Dict[str, Any]] = {}
+        for name, spec in REPO_SPECS.items():
+            repo_facts_ = facts.get(name)
+            if not repo_facts_:
+                continue
+            found = repo_facts_["pr_index"].get(issue_id, {})
+            branches = repo_facts_.get("branch_index")
+            per_repo[name] = {"prs": {base: _best_pr(found.get(base, [])) for base in spec["bases"]},
+                              "branch": None if branches is None else bool(branches.get(issue_id))}
+        out[issue_id] = per_repo
+    return out
 
 
 def _guard_check(base: str, need: str, state: str, found: Dict[str, List[Dict[str, Any]]], on_qa: bool,
@@ -635,6 +658,8 @@ def summarize_changes(changes: Dict[str, Any]) -> Dict[str, Any]:
 
 # ---- creating a missing PR -------------------------------------------------
 PR_PREFIX = {"qa-release": "QA", "master": "PROD", "prod-release": "PROD"}
+# The label the team puts on a PR into each base. Both repositories already have them; the desk never creates one.
+PR_LABEL = {"qa-release": "QA", "master": "PROD", "prod-release": "PROD"}
 
 
 def _check_issue_base(issue_id: Any, base: Any, repo_name: Any = ADMIN) -> Tuple[str, str]:
@@ -726,7 +751,7 @@ def draft_pr(repo_dir: Optional[str], issue_id: Any, base: Any, title: str = "",
         "issue_id": issue, "base": base,
         "title": f"{PR_PREFIX[base]}: #{issue} {title}".strip(),
         "body": "\n".join(lines) + "\n", "source": source,
-        "branches": branches, "head": head, "existing": existing, "repo": repo_name,
+        "branches": branches, "head": head, "existing": existing, "repo": repo_name, "label": PR_LABEL[base],
         "analysis": analysis, "warnings": warnings,
     }
 
@@ -1066,12 +1091,30 @@ def ai_pr_body(repo_dir: Optional[str], issue_id: Any, base: Any, head: Any, tit
             "sql": sum(len(v) for v in statements.values()), "warnings": warnings}
 
 
+def pr_label(repo: _Repo, base: str) -> Tuple[Optional[str], Optional[str]]:
+    """
+    The repository's existing label for a PR into `base` (`PR_LABEL`, matched case-insensitively against
+    `gh label list`) and a warning. A label the repository lacks is left off rather than created (gh would
+    refuse the whole PR over it); when the labels can't be read, the expected name is passed as is.
+    """
+    wanted = PR_LABEL[base]
+    try:
+        labels = repo.gh_json("label", "list", "--limit", "200", "--json", "name") or []
+    except ReleaseCheckError:
+        return wanted, None
+    match = next((label["name"] for label in labels if str(label.get("name", "")).lower() == wanted.lower()), None)
+    if match:
+        return match, None
+    return None, f"{repo.slug} has no {wanted} label, so the PR was created without one. Add it on GitHub."
+
+
 def create_pr(repo_dir: Optional[str], issue_id: Any, base: Any, head: Any, title: Any, body: Any,
               runner: Runner = _subprocess_runner, repo_name: str = ADMIN) -> Dict[str, Any]:
     """
-    `gh pr create` for a ticket whose branch is already on origin. Refuses an
-    unknown branch, a ticket that already has an open PR into `base`, and a
-    description without the `- #id - title` release-note entry. Never pushes.
+    `gh pr create` for a ticket whose branch is already on origin, labelled QA or
+    PROD by its base (`pr_label`). Refuses an unknown branch, a ticket that already
+    has an open PR into `base`, and a description without the `- #id - title`
+    release-note entry. Never pushes.
     """
     issue, base = _check_issue_base(issue_id, base, repo_name)
     title = title.strip() if isinstance(title, str) else ""
@@ -1091,12 +1134,13 @@ def create_pr(repo_dir: Optional[str], issue_id: Any, base: Any, head: Any, titl
     for pr in _open_prs(repo, base):
         if pr_task_id(pr) == issue or pr.get("headRefName") == head:
             raise ValueError(f"PR #{pr['number']} into {base} is already open for this ticket: {pr.get('url')}")
+    label, label_warning = pr_label(repo, base)
     out = repo.run("gh", "pr", "create", "--repo", repo.slug, "--base", base, "--head", head,
-                   "--title", title, "--body", body, timeout=90)
+                   "--title", title, "--body", body, *(("--label", label) if label else ()), timeout=90)
     url = next((line.strip() for line in reversed(out.splitlines()) if line.strip().startswith("https://")), "")
     number = re.search(r"/pull/(\d+)", url)
     return {"url": url, "number": int(number.group(1)) if number else None, "base": base, "head": head, "title": title,
-            "repo": repo_name}
+            "repo": repo_name, "label": label, "warnings": [label_warning] if label_warning else []}
 
 
 def open_prs(repo_dir: Optional[str], name: str, runner: Runner = _subprocess_runner) -> List[Dict[str, Any]]:
@@ -1113,6 +1157,36 @@ def open_prs(repo_dir: Optional[str], name: str, runner: Runner = _subprocess_ru
         return [{"repo": name, "base": b, "number": pr["number"], "url": pr.get("url"), "head": pr.get("headRefName"),
                  "issue": task_id_from_branch(pr.get("headRefName") or "")}
                 for b, f in lists.items() for pr in (f.result() or [])]
+
+
+def pr_status(repo_dir: Optional[str], name: str, number: Any, runner: Runner = _subprocess_runner) -> Dict[str, Any]:
+    """
+    Current state of one PR on GitHub (`gh pr view`): {repo, base, number, state, url, head, issue, merged_at}.
+    `state` is lowercase ("open", "merged", "closed"). Read only.
+    """
+    if name not in REPO_SPECS:
+        raise ValueError(f"Unknown repository: {name!r}.")
+    num = str(number or "").strip()
+    if not num.isdigit() or int(num) <= 0:
+        raise ValueError("PR number must be a positive integer.")
+    spec = REPO_SPECS[name]
+    repo = open_repo(repo_dir or default_repo_dir(name), runner, spec["slug"])
+    pr = repo.gh_json("pr", "view", num, "--json", "number,state,headRefName,baseRefName,url,mergedAt") or {}
+    if not pr or not pr.get("number"):
+        raise LookupError(f"PR #{num} not found in {name}.")
+    raw_state = str(pr.get("state") or "").lower()
+    if raw_state not in ("open", "merged", "closed"):
+        raw_state = "merged" if pr.get("mergedAt") else "open"
+    return {
+        "repo": name,
+        "base": pr.get("baseRefName"),
+        "number": pr["number"],
+        "state": raw_state,
+        "url": pr.get("url"),
+        "head": pr.get("headRefName"),
+        "issue": task_id_from_branch(pr.get("headRefName") or ""),
+        "merged_at": pr.get("mergedAt"),
+    }
 
 
 def repo_facts(repo_dir: Optional[str], name: str, runner: Runner = _subprocess_runner) -> Dict[str, Any]:
@@ -1171,7 +1245,9 @@ def build_report(
 ) -> Dict[str, Any]:
     """
     Builds the PR guard (`pr_guard`) for `extra_ids`, your tickets (planner,
-    watchlist, workflows): {generated_at, guard, timeline_error}. Each ticket is
+    watchlist, workflows, Jira board): {generated_at, guard, prs, timeline_error};
+    `prs` is every one of them's PRs and branches per repository (`ticket_prs`),
+    also the tickets the guard leaves out, from any project. Each ticket is
     kept only when `project_ok(project_id)` accepts its Timeline project (all are
     kept without it). `status_lookup(ids)` returns get_task_statuses rows; if it
     raises (auth, network) the guard is empty with `timeline_error` set. Each
@@ -1239,5 +1315,6 @@ def build_report(
         "repo": REPO,
         "repo_dir": path,
         "guard": guard,
+        "prs": ticket_prs(ids, facts),
         "timeline_error": timeline_error,
     }

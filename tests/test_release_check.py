@@ -172,7 +172,7 @@ def test_guard_report_is_read_only_and_covers_only_your_tickets(repo, pos):
 
     report = rc.build_report(repo, status_lookup=lookup, runner=fake_runner(calls), pos_dir=pos, extra_ids=["6666", "2222"])
     assert looked_up == [["6666", "2222"]]  # one lookup, only your tickets: not 1111/4444/5555 of the open PRs
-    assert set(report) == {"generated_at", "fetched", "repo", "repo_dir", "guard", "timeline_error"}
+    assert set(report) == {"generated_at", "fetched", "repo", "repo_dir", "guard", "prs", "timeline_error"}
     rows = {r["issue_id"]: r for r in report["guard"]["rows"]}
     assert set(rows) == {"6666", "2222"}
     assert _sections(report)["2222"][rc.ADMIN]["checks"][0]["message"] == "On qa-release"  # merged into qa-release
@@ -297,6 +297,18 @@ def test_missing_pos_checkout_is_an_error_entry(repo, tmp_path):
     report = _guard_report(repo, str(tmp_path / "nope"), ["6666"])
     assert "No duell-pos checkout" in report["guard"]["errors"]["duell-pos"]
     assert report["guard"]["rows"][0]["level"] == "missing"  # duell-admin still checked
+
+
+def test_report_prs_list_every_ticket_whatever_the_guard_keeps(repo, pos):
+    report = _guard_report(repo, pos, ["9999", "6666", "3333", "7777"])
+    prs = report["prs"]
+    assert prs["9999"][rc.POS]["prs"]["qa-release"]["number"] == 1530 and prs["9999"][rc.POS]["prs"]["qa-release"]["state"] == "merged"
+    assert prs["9999"][rc.POS]["branch"] is True and prs["9999"][rc.ADMIN] == {"prs": {"qa-release": None, "master": None}, "branch": False}
+    assert prs["6666"][rc.ADMIN]["branch"] is True and not any(prs["6666"][rc.ADMIN]["prs"].values())
+    assert prs["3333"][rc.ADMIN]["prs"]["master"]["number"] == 7
+    assert "7777" in prs and "7777" not in {r["issue_id"] for r in report["guard"]["rows"]}  # another project: not judged, still listed
+    unread = _guard_report(repo, pos, ["9999"], runner=fake_runner([], pos_ok=False))["prs"]["9999"]
+    assert set(unread) == {rc.ADMIN}  # a repository that could not be read is left out, not "no PR"
 
 
 def test_report_guard_keeps_the_button_when_branches_cannot_be_listed(repo, pos):
@@ -557,11 +569,13 @@ class TestPrGuard:
 
 # ---- draft and create a PR ----------------------------------------------
 def pr_runner(calls, branches=("5000-fix",), open_prs=None, other_prs=None, log="Fix the thing\nFix the thing\nAdd a test\n", ai=None,
-              names="", env_diff="", entity_diffs=None, own=None, fork="f0rk", released=None, picked=(), holders=None):
+              names="", env_diff="", entity_diffs=None, own=None, fork="f0rk", released=None, picked=(), holders=None,
+              labels=("bug", "PROD", "QA", "STAG"), pr_view=None):
     """
     `log` is the subjects in origin/<base>..origin/<head> (shas c0, c1, …); `own` the ones on the branch's own line
     (default: all); `released` the shas on a stage branch, {"<repo>:origin/<branch>": [sha, …]}; `picked` the shas
-    `git cherry` finds a copy of upstream; `holders` the branches holding a sha, {sha: [branch, …]}.
+    `git cherry` finds a copy of upstream; `holders` the branches holding a sha, {sha: [branch, …]}; `labels` the
+    repository's labels (None: `gh label list` fails).
     """
     ai = ai or {}
     shas = [(f"c{i}", subject) for i, subject in enumerate(log.splitlines())]
@@ -604,11 +618,20 @@ def pr_runner(calls, branches=("5000-fix",), open_prs=None, other_prs=None, log=
             return ai.get("code", 0), ai.get("out", "- #5000 - Fix the thing\n  - Fixed the thing\n"), ai.get("err", "")
         if args[:3] == ("gh", "pr", "create"):
             return 0, "Creating pull request...\nhttps://github.com/Panteon-norway/duell-admin/pull/77\n", ""
+        if args[:3] == ("gh", "label", "list"):
+            if labels is None:
+                return 1, "", "HTTP 502"
+            return 0, json.dumps([{"name": name} for name in labels]), ""
         if args[:3] == ("gh", "pr", "list"):
             state = args[args.index("--state") + 1]
             if state == "open" and "body" not in args[-3]:
                 return 0, json.dumps(open_prs or []), ""
             return 0, json.dumps((other_prs or {}).get(state, [])), ""
+        if args[:3] == ("gh", "pr", "view"):
+            return 0, json.dumps(pr_view if pr_view is not None else {
+                "number": int(args[3]), "state": "OPEN", "headRefName": "5000-fix", "baseRefName": "qa-release",
+                "url": f"https://github.com/Panteon-norway/duell-admin/pull/{args[3]}", "mergedAt": None,
+            }), ""
         return 1, "", f"unexpected {args}"
     return run
 
@@ -628,7 +651,7 @@ class TestDuellPos:
         with pytest.raises(ValueError, match="duell-pos can only go into qa-release or prod-release"):
             rc.draft_pr(pos, "5000", "master", "Fix", runner=pr_runner([]), repo_name=rc.POS)
         draft = rc.draft_pr(pos, "5000", "prod-release", "Fix", runner=pr_runner([]), repo_name=rc.POS)
-        assert draft["title"] == "PROD: #5000 Fix" and draft["base"] == "prod-release"
+        assert draft["title"] == "PROD: #5000 Fix" and draft["base"] == "prod-release" and draft["label"] == "PROD"
         with pytest.raises(ValueError, match="Unknown repository"):
             rc.draft_pr(pos, "5000", "qa-release", "Fix", runner=pr_runner([]), repo_name="duell-other")
 
@@ -656,7 +679,7 @@ class TestDraftAndCreate:
         assert draft["title"] == "QA: #5000 Fix the thing"
         assert draft["body"] == "- #5000 - Fix the thing\n  - Fix the thing\n  - Add a test\n"  # duplicates dropped
         assert draft["source"] == "commits" and draft["branches"] == ["5000-fix"] and draft["head"] == "5000-fix"
-        assert draft["existing"] == []
+        assert draft["existing"] == [] and draft["label"] == "QA"
         assert ("git", "log", "--no-merges", "--format=%H%x09%s", "origin/qa-release..origin/5000-fix") in calls
         assert ("git", "rev-list", "--first-parent", "--no-merges", "origin/5000-fix",
                 "--not", "origin/qa-release", "origin/master", "origin/development") in calls
@@ -701,11 +724,48 @@ class TestDraftAndCreate:
         body = "- #5000 - Fix the thing\n  - Fixed it\n"
         result = rc.create_pr(repo, "5000", "qa-release", "5000-fix", "QA: #5000 Fix the thing", body, runner=pr_runner(calls))
         assert result == {"url": "https://github.com/Panteon-norway/duell-admin/pull/77", "number": 77,
-                          "base": "qa-release", "head": "5000-fix", "title": "QA: #5000 Fix the thing", "repo": "duell-admin"}
+                          "base": "qa-release", "head": "5000-fix", "title": "QA: #5000 Fix the thing", "repo": "duell-admin",
+                          "label": "QA", "warnings": []}
         create = [c for c in calls if c[:3] == ("gh", "pr", "create")]
         assert create == [("gh", "pr", "create", "--repo", "Panteon-norway/duell-admin", "--base", "qa-release",
-                           "--head", "5000-fix", "--title", "QA: #5000 Fix the thing", "--body", body.strip())]
+                           "--head", "5000-fix", "--title", "QA: #5000 Fix the thing", "--body", body.strip(), "--label", "QA")]
         assert not any(c[0] == "git" and c[1] in ("push", "merge", "commit") for c in calls)
+        assert not any(c[:3] == ("gh", "label", "create") for c in calls)
+
+    @pytest.mark.parametrize("repo_name,base,expected", [
+        (rc.ADMIN, "qa-release", "QA"), (rc.ADMIN, "master", "PROD"), (rc.POS, "qa-release", "QA"), (rc.POS, "prod-release", "PROD"),
+    ])
+    def test_create_labels_the_pr_by_its_base(self, repo, pos, repo_name, base, expected):
+        calls = []
+        checkout = pos if repo_name == rc.POS else repo
+        result = rc.create_pr(checkout, "5000", base, "5000-fix", f"{rc.PR_PREFIX[base]}: #5000 x", "- #5000 - x\n  - y\n",
+                              runner=pr_runner(calls), repo_name=repo_name)
+        (create,) = [c for c in calls if c[:3] == ("gh", "pr", "create")]
+        assert create[-2:] == ("--label", expected) and result["label"] == expected and result["warnings"] == []
+        assert ("gh", "label", "list", "--limit", "200", "--json", "name", "--repo", rc.REPO_SPECS[repo_name]["slug"]) in calls
+
+    def test_create_reuses_the_label_as_the_repo_spells_it(self, repo):
+        calls = []
+        result = rc.create_pr(repo, "5000", "master", "5000-fix", "PROD: #5000 x", "- #5000 - x\n  - y\n",
+                              runner=pr_runner(calls, labels=("qa", "Prod")))
+        (create,) = [c for c in calls if c[:3] == ("gh", "pr", "create")]
+        assert create[-2:] == ("--label", "Prod") and result["label"] == "Prod"
+
+    def test_create_leaves_a_missing_label_off_and_never_creates_it(self, repo):
+        calls = []
+        result = rc.create_pr(repo, "5000", "master", "5000-fix", "PROD: #5000 x", "- #5000 - x\n  - y\n",
+                              runner=pr_runner(calls, labels=("bug", "QA")))
+        (create,) = [c for c in calls if c[:3] == ("gh", "pr", "create")]
+        assert "--label" not in create and result["label"] is None
+        assert "has no PROD label" in result["warnings"][0]
+        assert not any(c[:3] == ("gh", "label", "create") for c in calls)
+
+    def test_create_passes_the_label_when_labels_cannot_be_read(self, repo):
+        calls = []
+        result = rc.create_pr(repo, "5000", "qa-release", "5000-fix", "QA: #5000 x", "- #5000 - x\n  - y\n",
+                              runner=pr_runner(calls, labels=None))
+        (create,) = [c for c in calls if c[:3] == ("gh", "pr", "create")]
+        assert create[-2:] == ("--label", "QA") and result["warnings"] == []
 
     @pytest.mark.parametrize("kwargs,message", [
         ({"issue": "abc"}, "Issue ID must be a number"),
@@ -766,18 +826,20 @@ def pr_client(monkeypatch, tmp_path):
 
 
 def test_pr_guard_is_cache_only(pr_client):
-    assert pr_client.get("/api/pr-guard").json() == {"guard": None, "generated_at": None}
+    assert pr_client.get("/api/pr-guard").json() == {"guard": None, "prs": None, "generated_at": None}
     pr_client.post("/api/pr-guard", headers={"X-Timeline-Desk": "1"})
     body = pr_client.get("/api/pr-guard").json()
     assert body["guard"]["counts"]["missing"] == 1 and body["generated_at"].startswith("2026-10-16")
 
 
 def test_guard_build_gets_only_duell_admin_projects(pr_client, monkeypatch):
+    import jira_board
     import task_events
     monkeypatch.setattr(task_events, "list_watchlist", lambda base_dir, active_only=False: [{"issue_number": 8001}])
+    monkeypatch.setattr(jira_board, "board", lambda base_dir: {"cards": [{"issue_number": 8002}]})
     pr_client.post("/api/pr-guard", headers={"X-Timeline-Desk": "1"})
     kwargs = pr_client.seen["builds"][-1]
-    assert "8001" in kwargs["extra_ids"] and set(kwargs) == {"pos_dir", "extra_ids", "project_ok"}
+    assert {"8001", "8002"} <= set(kwargs["extra_ids"]) and set(kwargs) == {"pos_dir", "extra_ids", "project_ok"}
     assert kwargs["project_ok"](16) and kwargs["project_ok"]("16")
     assert not kwargs["project_ok"](77) and not kwargs["project_ok"](None)
 
@@ -804,6 +866,44 @@ def test_pr_create_endpoint(pr_client):
     bad = pr_client.post("/api/pr/create", json={**payload, "head": "other"}, headers={"X-Timeline-Desk": "1"})
     assert bad.status_code == 400 and "isn't one of #5000's branches" in bad.json()["error"]
     assert pr_client.post("/api/pr/create", json={}, headers={"X-Timeline-Desk": "1"}).status_code == 400
+
+
+def test_pr_status_returns_normalized_state_and_validates(repo):
+    calls = []
+    open_row = rc.pr_status(repo, rc.ADMIN, 973, runner=pr_runner(calls))
+    assert open_row == {
+        "repo": rc.ADMIN, "base": "qa-release", "number": 973, "state": "open",
+        "url": "https://github.com/Panteon-norway/duell-admin/pull/973", "head": "5000-fix",
+        "issue": "5000", "merged_at": None,
+    }
+    assert any(c[:4] == ("gh", "pr", "view", "973") for c in calls)
+
+    merged_view = {
+        "number": 1744, "state": "MERGED", "headRefName": "5916-Whitelabel-z-report-email",
+        "baseRefName": "qa-release", "url": "https://github.com/Panteon-norway/duell-pos/pull/1744",
+        "mergedAt": "2026-12-21T07:00:00Z",
+    }
+    merged_row = rc.pr_status(repo, rc.ADMIN, "1744", runner=pr_runner([], pr_view=merged_view))
+    assert merged_row["state"] == "merged" and merged_row["issue"] == "5916" and merged_row["merged_at"] == "2026-12-21T07:00:00Z"
+
+    closed_row = rc.pr_status(repo, rc.ADMIN, "1744", runner=pr_runner([], pr_view={**merged_view, "state": "CLOSED", "mergedAt": None}))
+    assert closed_row["state"] == "closed" and closed_row["merged_at"] is None
+
+    with pytest.raises(LookupError, match="not found"):
+        rc.pr_status(repo, rc.ADMIN, "404", runner=pr_runner([], pr_view={}))
+    with pytest.raises(ValueError, match="positive integer"):
+        rc.pr_status(repo, rc.ADMIN, "abc", runner=pr_runner([]))
+    with pytest.raises(ValueError, match="Unknown repository"):
+        rc.pr_status(repo, "other", "1", runner=pr_runner([]))
+
+
+def test_pr_status_endpoint(pr_client):
+    r = pr_client.get("/api/pr/status", params={"repo": "duell-admin", "number": "973"})
+    assert r.status_code == 200 and r.json()["number"] == 973 and r.json()["state"] == "open"
+    pos_r = pr_client.get("/api/pr/status", params={"repo": "duell-pos", "number": "1744"})
+    assert pos_r.status_code == 200 and pos_r.json()["repo"] == "duell-pos" and pos_r.json()["number"] == 1744
+    assert pr_client.get("/api/pr/status", params={"repo": "duell-admin", "number": "nope"}).status_code == 400
+    assert pr_client.get("/api/pr/status", params={"repo": "bad", "number": "1"}).status_code == 400
 
 
 # ---- AI-written description ---------------------------------------------

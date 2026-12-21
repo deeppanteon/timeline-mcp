@@ -359,6 +359,63 @@ def release_state(stages: Dict[str, Optional[int]]) -> str:
     return "before qa"
 
 
+# Timeline's own stage names for "development and testing are done, QA has not started". The ticket stays before QA
+# until a tester starts QA (QA in progress), which is not in the developer's hands, so code on the QA server in this
+# stage is waiting for QA, not a stage nobody updated.
+QA_PENDING_STATUSES = {"qa pending", "testing completed", "testing done"}
+
+
+def waiting_for_qa(status: Optional[Dict[str, Any]]) -> bool:
+    """
+    True when a status row (extract_task_status) is before QA only because QA has not started: its stage says QA
+    pending (or testing completed), or Development and Testing are done or skipped while QA has not started.
+    """
+    if not status or status.get("release_state") != "before qa":
+        return False
+    if str(status.get("stage_status") or "").strip().lower() in QA_PENDING_STATUSES:
+        return True
+    stages = status.get("stages") or {}
+    passed = ("done", "skipped")
+    return stages.get("Development") in passed and stages.get("Testing") in passed and stages.get("QA") == "not started"
+
+
+# Timeline's Roadmap: the production release a task is planned for (`release`, dd.mm.yyyy, null when none is set).
+# A planned release this close (days) that is not ready yet is pointed out.
+RELEASE_SOON_DAYS = 3
+
+
+def planned_release(status: Optional[Dict[str, Any]], shipped: bool, today: date) -> Optional[Dict[str, Any]]:
+    """
+    Where a task stands against the release date set on Timeline's Roadmap, or None without one:
+    {date (ISO), days (until it; negative once passed), soon (0..RELEASE_SOON_DAYS days away), state}. `status` is
+    a status row (extract_task_status), `shipped` whether the release notes or the code put it on production.
+    state: released (shipped), live (Timeline says Live), late (the date passed and neither), ready (QA approved),
+    on_qa (in QA, or waiting for QA to start), blocked (QA blocked), dev (before QA).
+    """
+    raw = (status or {}).get("release_date")
+    try:
+        planned = date.fromisoformat(str(raw)[:10])
+    except (TypeError, ValueError):
+        return None
+    days = (planned - today).days
+    stage = status.get("release_state")
+    if shipped:
+        state = "released"
+    elif stage == "live":
+        state = "live"
+    elif days < 0:
+        state = "late"
+    elif stage == "qa approved":
+        state = "ready"
+    elif stage == "qa blocked":
+        state = "blocked"
+    elif stage == "in qa" or waiting_for_qa(status):
+        state = "on_qa"
+    else:
+        state = "dev"
+    return {"date": planned.isoformat(), "days": days, "soon": 0 <= days <= RELEASE_SOON_DAYS, "state": state}
+
+
 def _hours(value: Any) -> Optional[float]:
     """Timeline sends hours as numbers or strings with a decimal comma ("108,42"); None when missing."""
     try:
@@ -371,8 +428,9 @@ def extract_task_status(raw_task: Dict[str, Any], issue_id: str) -> Dict[str, An
     """
     Pulls the workflow status out of an API-1 (taskbyissue) response:
     {"issue_id", "title", "project_id", "task_status", "stage_status", "stages",
-    "release_state", "qa_approved"}. `stages` maps each TASK_STAGES label to its
+    "release_state", "qa_approved", "release_date", …}. `stages` maps each TASK_STAGES label to its
     progress word. `qa_approved` is true once QA is done (or the task is already live).
+    `release_date` is the release the task is planned for on Timeline's Roadmap (ISO, None when not set).
     """
     data = raw_task.get("data") if isinstance(raw_task.get("data"), dict) else raw_task
     data = data or {}
@@ -385,6 +443,7 @@ def extract_task_status(raw_task: Dict[str, Any], issue_id: str) -> Dict[str, An
         "task_status": data.get("task_status") or "",
         "stage_status": data.get("stage_status") or "",
         "deadline": _normalize_date(data.get("deadline") or "") or None,
+        "release_date": _normalize_date(data.get("release") or "") or None,
         "hours_spent": _hours(data.get("hours_spent")),
         "hours_estimated": _hours(data.get("estimated_hours")),
         "stages": {
@@ -420,13 +479,19 @@ def get_task_statuses(
             ordered.append(issue_id)
 
     def lookup(issue_id: str) -> Dict[str, Any]:
-        try:
-            return extract_task_status(get_task_by_issue(issue_id, headers), issue_id)
-        except requests.HTTPError as exc:
-            code = exc.response.status_code if exc.response is not None else None
-            if code in _TASK_NOT_FOUND:
-                return {"issue_id": issue_id, "error": "not found"}
-            raise
+        for attempt in range(2):
+            try:
+                return extract_task_status(get_task_by_issue(issue_id, headers), issue_id)
+            except requests.ConnectionError:
+                # Pooled keep-alive sockets can be closed by the server mid-batch (RemoteDisconnected);
+                # retry once on a fresh connection before treating Timeline as unreachable.
+                if attempt == 1:
+                    raise
+            except requests.HTTPError as exc:
+                code = exc.response.status_code if exc.response is not None else None
+                if code in _TASK_NOT_FOUND:
+                    return {"issue_id": issue_id, "error": "not found"}
+                raise
 
     pending = [i for i in ordered if i not in results]
     with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(pending) or 1))) as pool:
@@ -1365,6 +1430,12 @@ def _open_planner_db(base_dir: Optional[str], create: bool) -> Optional[sqlite3.
         conn.execute("CREATE TABLE IF NOT EXISTS release_ignored (issue_number TEXT PRIMARY KEY, title TEXT, "
                      "note TEXT, ignored_at TEXT NOT NULL)")
         conn.execute("PRAGMA user_version = 17")
+        conn.commit()
+    if conn.execute("PRAGMA user_version").fetchone()[0] < 18:
+        # The Coverage page's own ignore list (separate from the Releases page's): tickets you took off it by hand.
+        conn.execute("CREATE TABLE IF NOT EXISTS coverage_ignored (issue_number TEXT PRIMARY KEY, title TEXT, "
+                     "note TEXT, ignored_at TEXT NOT NULL)")
+        conn.execute("PRAGMA user_version = 18")
         conn.commit()
     return conn
 

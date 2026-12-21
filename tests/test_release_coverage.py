@@ -549,6 +549,37 @@ def test_attach_timeline_adds_title_status_and_flags():
     assert out["tickets"][1]["flags"] == [] and out["tickets"][1]["timeline"] is None
 
 
+def test_attach_timeline_adds_the_roadmap_release_date():
+    report = {"tickets": [_ticket("on_qa", missing_prod=1)], "errors": {}}
+    out = cov.attach_timeline(report, lambda ids: [_status("qa approved", release_date="2026-12-15")], now=dt.datetime(2026, 12, 11, 12))
+    t = out["tickets"][0]
+    assert t["timeline"]["release_date"] == "2026-12-15"
+    assert t["plan"] == {"date": "2026-12-15", "days": 4, "soon": False, "state": "ready"}
+
+
+TODAY = dt.date(2026, 12, 11)
+
+
+def test_flag_release_date_passed_with_commits_not_on_production():
+    flags = cov.timeline_flags(_ticket("on_qa", missing_prod=2), _status("qa approved", release_date="2026-12-10"), TODAY)
+    assert keys(flags) == ["release_date_passed"] and flags[0]["level"] == "missing"  # instead of the amber approved_not_on_prod
+    assert flags[0]["text"] == "Planned for production on 10.12.2026 (Timeline's Roadmap), but 2 commits not on production."
+    assert cov.timeline_flags(_ticket("shipped"), _status("live", release_date="2026-12-10"), TODAY) == []  # it went out
+    # QA approved with a release date still ahead (or today): not on production yet is expected (#6358)
+    assert cov.timeline_flags(_ticket("on_qa", missing_prod=2), _status("qa approved", release_date="2026-12-15"), TODAY) == []
+    assert cov.timeline_flags(_ticket("on_qa", missing_prod=2), _status("qa approved", release_date="2026-12-11"), TODAY) == []
+
+
+def test_flag_release_date_near_with_commits_not_on_qa():
+    flags = cov.timeline_flags(_ticket("not_released", missing_qa=1, missing_prod=1), _status("before qa", release_date="2026-12-12"), TODAY)
+    assert keys(flags) == ["release_soon_not_on_qa"] and flags[0]["level"] == "warn"
+    assert "on 12.12.2026 (tomorrow), but 1 commit not on QA yet" in flags[0]["text"]
+    # far off: nothing yet; in a QA stage qa_not_on_qa already says it
+    assert cov.timeline_flags(_ticket("not_released", missing_qa=1, missing_prod=1), _status("before qa", release_date="2026-12-20"), TODAY) == []
+    assert keys(cov.timeline_flags(_ticket("not_released", missing_qa=1, missing_prod=1), _status("in qa", release_date="2026-12-12"), TODAY)) == [
+        "qa_not_on_qa"]
+
+
 def test_attach_timeline_failure_keeps_the_git_report():
     report = {"tickets": [_ticket("not_on_prod", missing_qa=1, missing_prod=6)], "errors": {}}
 
@@ -560,6 +591,28 @@ def test_attach_timeline_failure_keeps_the_git_report():
     assert cov.attach_timeline({"tickets": [], "errors": {}}, lookup)["timeline_error"] is None  # nothing to ask, no call
     assert cov.attach_timeline({"tickets": [_ticket("shipped", last="2020-01-01T00:00:00+00:00")], "errors": {}},
                                lookup, now=dt.datetime(2026, 11, 6))["timeline_error"] is None
+
+
+def test_build_coverage_does_not_retire_or_close_on_timeline_error(admin, pos, tmp_path, monkeypatch):
+    admin.branch("300-old")
+    admin.commit("TL #300 old work", date="2026-03-01T10:00:00+00:00")
+    admin.push("300-old")
+    ship(admin, "300-old")
+    admin.branch("400-open")
+    admin.commit("TL #400 open work", date="2026-10-30T10:00:00+00:00")
+    admin.push("400-open")
+    admin.sync()
+    base = str(tmp_path / "base")
+    monkeypatch.setattr(cov, "_open", lambda path, name, runner: admin.repo if name == rc.ADMIN else pos.repo)
+
+    def broken_lookup(ids):
+        raise RuntimeError("connection dropped")
+
+    out = cov.build_coverage({}, ["me@example.com"], since="2000-01-01", base_dir=base, fetch=False,
+                             status_lookup=broken_lookup, now=dt.datetime(2026, 11, 6, tzinfo=dt.timezone.utc))
+    assert out["timeline_error"] == "connection dropped"
+    assert out["retired"] == [] and out["closed"] == []
+    assert cov.retired_issues(base) == {} and cov.closed_issues(base) == set()
 
 
 def test_combine_gives_every_ticket_empty_timeline_fields():
@@ -821,3 +874,21 @@ def test_repo_rows_carry_the_github_url_for_commit_links():
     assert row["url"] == "https://github.com/Panteon-norway/duell-pos"  # a commit is <url>/commit/<sha>
     assert cov.summarize("4542", rc.ADMIN, [], [commit])["url"] == "https://github.com/Panteon-norway/duell-admin"
     assert cov.summarize("4542", "unknown-repo", [], [commit])["url"] is None
+
+
+def test_apply_ignored_takes_tickets_off_the_page_and_keeps_the_report():
+    report = {"tickets": [{"issue": "4542", "title": "Stock", "state": "dropped", "flags": [{"level": "missing"}]},
+                          {"issue": "5116", "title": "Staging", "state": "on_qa", "flags": []}],
+              "errors": {}, "hidden": {"closed": 1, "retired": 0}}
+    ignored = {"4542": {"title": "Stock", "note": "reverted on purpose", "ignored_at": "2026-12-04T10:00:00"},
+               "4000": {"title": "Old one", "note": "", "ignored_at": "2026-12-03T10:00:00"}}
+    shown = cov.apply_ignored(report, ignored)
+    assert [t["issue"] for t in shown["tickets"]] == ["5116"] and shown["hidden"] == report["hidden"]
+    first, second = shown["ignored"]  # newest first
+    assert first["issue"] == "4542" and first["state"] == "dropped" and first["ignored"]["note"] == "reverted on purpose"
+    # a ticket the report has no row for (closed, retired or unsubscribed) still shows, so it can be brought back
+    assert second == {"issue": "4000", "title": "Old one", "state": "n/a", "repos": {}, "flags": [], "absent": True,
+                      "ignored": ignored["4000"]}
+    assert [t["issue"] for t in report["tickets"]] == ["4542", "5116"] and "ignored" not in report
+    assert cov.apply_ignored(None, ignored) is None
+    assert cov.apply_ignored(report, {})["ignored"] == []

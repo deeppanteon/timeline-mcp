@@ -785,6 +785,33 @@ def _stage_task(title="T", stage_status="QA in progress", **codes):
     return {"data": {"title": title, "task_status": "open", "stage_status": stage_status, **base, **codes}}
 
 
+class TestPlannedRelease:
+    TODAY = date(2026, 12, 11)
+
+    def plan(self, release_state, release_date="2026-12-15", shipped=False, **extra):
+        return pc.planned_release({"release_state": release_state, "release_date": release_date, **extra}, shipped, self.TODAY)
+
+    def test_no_date_no_plan(self):
+        assert self.plan("qa approved", release_date=None) is None and pc.planned_release(None, False, self.TODAY) is None
+
+    def test_states(self):
+        assert self.plan("qa approved") == {"date": "2026-12-15", "days": 4, "soon": False, "state": "ready"}
+        assert self.plan("in qa")["state"] == "on_qa"
+        assert self.plan("before qa", stage_status="QA pending")["state"] == "on_qa"  # waiting for QA to start
+        assert self.plan("before qa", stage_status="Development in progress")["state"] == "dev"
+        assert self.plan("qa blocked")["state"] == "blocked"
+        assert self.plan("live")["state"] == "live"
+        assert self.plan("in qa", shipped=True)["state"] == "released"  # the notes or the code win
+
+    def test_a_passed_date_is_late_until_it_is_out(self):
+        assert self.plan("qa approved", "2026-12-10") == {"date": "2026-12-10", "days": -1, "soon": False, "state": "late"}
+        assert self.plan("qa approved", "2026-12-10", shipped=True)["state"] == "released"
+        assert self.plan("live", "2026-12-10")["state"] == "live"
+
+    def test_soon_is_today_up_to_three_days(self):
+        assert [self.plan("in qa", f"2026-12-{d}")["soon"] for d in (11, 14, 15)] == [True, True, False]
+
+
 class TestTaskStatuses:
     @pytest.mark.parametrize("qa,live,expected", [
         (0, 0, "before qa"), (2, 0, "in qa"), (3, 0, "qa blocked"),
@@ -801,6 +828,12 @@ class TestTaskStatuses:
         assert status["release_state"] == "qa approved" and status["qa_approved"] is True
         assert status["project_id"] is None
         assert pc.extract_task_status({"data": {"project_id": 16}}, "1")["project_id"] == 16
+
+    def test_release_date_from_the_roadmap(self):
+        task = _stage_task("Retry", "Going live pending", stage_qa=4)
+        task["data"]["release"] = "15.12.2026"
+        assert pc.extract_task_status(task, "6358")["release_date"] == "2026-12-15"
+        assert pc.extract_task_status(_stage_task(), "1")["release_date"] is None  # no date set: null
 
     def test_unknown_stage_code(self):
         status = pc.extract_task_status({"data": {"stage_qa": "x"}}, "1")
@@ -837,6 +870,32 @@ class TestTaskStatuses:
         monkeypatch.setattr(pc._SESSION, "get", lambda *a, **k: _FakeResponse(401))
         with pytest.raises(PermissionError):
             pc.get_task_statuses(["1"], {})
+
+    def test_bulk_lookup_retries_transient_connection_error_once(self, monkeypatch):
+        attempts = []
+
+        def flaky(issue_id, headers, company_id=None):
+            attempts.append(issue_id)
+            if len(attempts) == 1:
+                raise requests.ConnectionError("Remote end closed connection without response")
+            return _stage_task("Recovered", stage_qa=2)
+
+        monkeypatch.setattr(pc, "get_task_by_issue", flaky)
+        statuses = pc.get_task_statuses(["5525"], {})
+        assert attempts == ["5525", "5525"]
+        assert statuses[0]["title"] == "Recovered"
+
+    def test_bulk_lookup_raises_persistent_connection_error(self, monkeypatch):
+        attempts = []
+
+        def down(issue_id, headers, company_id=None):
+            attempts.append(issue_id)
+            raise requests.ConnectionError("down")
+
+        monkeypatch.setattr(pc, "get_task_by_issue", down)
+        with pytest.raises(requests.ConnectionError):
+            pc.get_task_statuses(["5525"], {})
+        assert attempts == ["5525", "5525"]
 
     def test_render(self):
         statuses = [

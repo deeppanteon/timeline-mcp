@@ -49,7 +49,7 @@ WEB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 HOSTNAME = "timeline.localhost"
 ALLOWED_HOSTS = ["127.0.0.1", "localhost", HOSTNAME]
 MAX_STATUS_IDS = 100
-MAX_GUARD_IDS = 60  # extra tickets (planner, watchlist, workflows) looked up for the PR guard
+MAX_GUARD_IDS = 60  # extra tickets (planner, watchlist, workflows, Jira board) looked up for the PR guard
 # Polling is tiered so it feels live without spikes. Every HEARTBEAT the `now`
 # planner period (1 request) and the watched tasks' timelines (1 each) are read;
 # the full planner check (3 periods) runs when the heartbeat sees `now` change, or
@@ -342,14 +342,40 @@ def create_app(
             return {"guard": release["report"]["guard"], "generated_at": release["report"]["generated_at"]}
         return _respond(build)
 
+    def shown_coverage(report: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        # Coverage's own ignore list (not the Releases page's), applied on every read like the Releases one.
+        return release_coverage.apply_ignored(report, release_notes.ignored_tickets(base_dir, page="coverage"))
+
     def api_coverage(request: Request):
-        return JSONResponse({"report": coverage.report, "step": coverage.step, "log": coverage.steps(), "error": coverage.error})
+        return JSONResponse({"report": shown_coverage(coverage.report), "step": coverage.step, "log": coverage.steps(),
+                             "error": coverage.error})
 
     def api_coverage_refresh(request: Request):
         # Runs git fetch in both checkouts, so it is a POST with the header guard.
         if request.headers.get("x-timeline-desk") != "1":
             return JSONResponse({"error": "Missing X-Timeline-Desk header."}, status_code=403)
-        return _respond(lambda: {"report": rebuild_coverage()})
+        return _respond(lambda: {"report": shown_coverage(rebuild_coverage())})
+
+    async def api_coverage_ignore(request: Request):
+        denied = guarded(request)
+        if denied:
+            return denied
+        body = await json_body(request)
+
+        def ignore():
+            release_notes.ignore_ticket(base_dir, body.get("issue"), body.get("note"), body.get("title"), page="coverage")
+            return {"report": shown_coverage(coverage.report)}
+        return await run_in_threadpool(_respond, ignore)
+
+    def api_coverage_unignore(request: Request):
+        denied = guarded(request)
+        if denied:
+            return denied
+
+        def unignore():
+            release_notes.unignore_ticket(base_dir, request.path_params["issue"], page="coverage")
+            return {"report": shown_coverage(coverage.report)}
+        return _respond(unignore)
 
     def rebuild_coverage() -> Dict[str, Any]:
         return run_coverage(coverage, coverage_builder, work_config(), base_dir, repo_dir, pos_dir,
@@ -395,7 +421,8 @@ def create_app(
         return _respond(unignore)
 
     def guard_candidates() -> List[str]:
-        """The user's own tickets, whose stage should match their PRs: planner, watchlist (watched), active workflows."""
+        """The user's own tickets, whose stage should match their PRs: planner, watchlist (watched), active workflows,
+        and the cards on the Jira board (its PR created flag and the Releases page's QA line ask about their PRs)."""
         ids: List[str] = []
         try:
             overview = panteon_client.planner_overview(
@@ -406,6 +433,10 @@ def create_app(
             pass
         ids += [str(w["issue_number"]) for w in task_events.list_watchlist(base_dir, active_only=True)]
         ids += [str(w["issue"]) for w in workflow.list_workflows(base_dir, None) if w["state"] == "active"]
+        try:
+            ids += [str(c["issue_number"]) for c in jira_board.board(base_dir)["cards"]]
+        except Exception:  # an unreadable board must not stop the guard
+            pass
         return list(dict.fromkeys(ids))[:MAX_GUARD_IDS]
 
     def guard_project_ok() -> Callable[[Any], bool]:
@@ -417,6 +448,7 @@ def create_app(
     def api_pr_guard(request: Request):
         report = release["report"]
         return JSONResponse({"guard": report.get("guard") if report else None,
+                             "prs": report.get("prs") if report else None,
                              "generated_at": report.get("generated_at") if report else None})
 
     def task_for_pr(issue: str) -> Dict[str, Any]:
@@ -460,6 +492,14 @@ def create_app(
                     continue  # a repo that can't be read just shows no PR numbers
             return {"prs": found}
         return _respond(collect)
+
+    def api_pr_status(request: Request):
+        params = request.query_params
+
+        def status():
+            where = repo_args(params.get("repo"))
+            return release_check.pr_status(where["repo_dir"], where["repo_name"], params.get("number"), **pr_kwargs)
+        return _respond(status)
 
     async def api_pr_describe(request: Request):
         # Runs `claude -p` (your Claude usage), so it is a POST with the header guard like the other actions.
@@ -871,6 +911,8 @@ def create_app(
         Route("/api/attachment/{name}", storage_proxy("attachments")),
         Route("/api/coverage", api_coverage),
         Route("/api/coverage", api_coverage_refresh, methods=["POST"]),
+        Route("/api/coverage/ignore", api_coverage_ignore, methods=["POST"]),
+        Route("/api/coverage/ignore/{issue}", api_coverage_unignore, methods=["DELETE"]),
         Route("/api/releases", api_releases),
         Route("/api/releases", api_releases_refresh, methods=["POST"]),
         Route("/api/releases/ignore", api_releases_ignore, methods=["POST"]),
@@ -881,6 +923,7 @@ def create_app(
         Route("/api/pr/describe", api_pr_describe, methods=["POST"]),
         Route("/api/pr/commits", api_pr_commits),
         Route("/api/pr/open", api_pr_open),
+        Route("/api/pr/status", api_pr_status),
         Route("/api/pr/create", api_pr_create, methods=["POST"]),
         Route("/api/project/{project}/tasks", api_project_tasks),
         Route("/api/about", api_about),
@@ -918,7 +961,7 @@ def run_coverage(cache: CoverageCache, builder: Callable[..., Any], config: Dict
             return cache.report
         cache.begin()
         try:
-            cache.report = builder(
+            report = builder(
                 dirs={release_check.ADMIN: repo_dir, release_check.POS: pos_dir},
                 authors=config.get("git_authors") or None,
                 base_dir=base_dir,
@@ -929,6 +972,12 @@ def run_coverage(cache: CoverageCache, builder: Callable[..., Any], config: Dict
         except Exception as exc:
             cache.end(str(exc) or exc.__class__.__name__)
             raise
+        if report and report.get("timeline_error"):
+            # Do not keep an incomplete report cached: the next visit must re-fetch everything cleanly.
+            cache.report = None
+            cache.end(report["timeline_error"])
+            return report
+        cache.report = report
         cache.end()
         link_tickets(cache.report, config)
         return cache.report
@@ -962,10 +1011,16 @@ def run_release_notes(cache: ReportCache, builder: Callable[..., Any], config: D
             return cache.report
         cache.begin()
         try:
-            cache.report = builder(status_lookup=status_lookup, subscribed=subscribed, progress=cache.note)
+            report = builder(status_lookup=status_lookup, subscribed=subscribed, progress=cache.note)
         except Exception as exc:
             cache.end(str(exc) or exc.__class__.__name__)
             raise
+        if report and report.get("timeline_error"):
+            # Do not keep an incomplete report cached: the next visit must re-fetch everything cleanly.
+            cache.report = None
+            cache.end(report["timeline_error"])
+            return report
+        cache.report = report
         cache.end()
         link_tickets(cache.report, config)
         if cache.report is not None:

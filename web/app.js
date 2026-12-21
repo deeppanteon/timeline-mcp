@@ -936,7 +936,7 @@ const guardState = { busy: false, failedAt: 0 };
 async function getGuard() {
   try {
     const r = await api("/api/pr-guard");
-    cache.guard = r.guard ? { rows: new Map(r.guard.rows.map((row) => [row.issue_id, row])), at: r.generated_at } : null;
+    cache.guard = r.guard ? { rows: new Map(r.guard.rows.map((row) => [row.issue_id, row])), at: r.generated_at, prs: r.prs || {} } : null;
   } catch {
     cache.guard = null;
   }
@@ -949,11 +949,21 @@ const guardBox = (issue, title) => h("section", { class: "wf pr-box", "data-issu
 // The row with the live list of open PRs applied, so a PR made after the last guard report counts at once.
 const LEVEL_RANK = { ok: 0, warn: 1, missing: 2 };
 function withLivePrs(row) {
-  if (!openPrs.loaded || !openPrs.map.size) return row;
+  if (!openPrs.loaded || (!openPrs.map.size && !openPrs.merged.size && !openPrs.closed.size)) return row;
   let changed = false;
   const sections = row.sections.map((section) => {
     const checks = section.checks.map((check) => {
-      const live = !check.pr && openPrs.map.get(openPrKey(check.repo, row.issue_id, check.base));
+      const key = openPrKey(check.repo, row.issue_id, check.base);
+      const merged = openPrs.merged.get(key);
+      if (merged && (!check.pr || check.pr.number === merged.number || check.pr.state === "open")) {
+        changed = true;
+        return { ...check, level: "ok", can_create: false, pr: { number: merged.number, url: merged.url, state: "merged" } };
+      }
+      if (openPrs.closed.has(key) && check.pr && check.pr.state === "open") {
+        changed = true;
+        return { ...check, level: "missing", can_create: !check.no_branch, pr: null };
+      }
+      const live = !check.pr && openPrs.map.get(key);
       if (!live) return check;
       changed = true;
       return { ...check, level: "warn", can_create: false, pr: { number: live.number, url: live.url, state: "open" } };
@@ -974,6 +984,7 @@ function guardBadge(row) {
 }
 
 function fillGuardSlots() {
+  document.dispatchEvent(new CustomEvent("pr-guard"));
   for (const slot of document.querySelectorAll(".pr-slot")) {
     const row = cache.guard && cache.guard.rows.get(slot.dataset.issue);
     put(slot, row ? guardBadge(withLivePrs(row)) : null);
@@ -1020,8 +1031,16 @@ const prIcon = (level) => h("span", { class: `pr-ico ${level}`, role: "img", "ar
 
 function checkLine(row, check, title, onChange) {
   // The guard report can be up to half an hour old; the live list of open PRs wins over its "no PR yet".
-  const live = !check.pr && openPrs.map.get(openPrKey(check.repo, row.issue_id, check.base));
-  if (live) check = { ...check, level: "warn", can_create: false, pr: { number: live.number, url: live.url, state: "open" } };
+  const key = openPrKey(check.repo, row.issue_id, check.base);
+  const merged = openPrs.merged.get(key);
+  if (merged && (!check.pr || check.pr.number === merged.number || check.pr.state === "open")) {
+    check = { ...check, level: "ok", can_create: false, pr: { number: merged.number, url: merged.url, state: "merged" } };
+  } else if (openPrs.closed.has(key) && check.pr && check.pr.state === "open") {
+    check = { ...check, level: "missing", can_create: !check.no_branch, pr: null };
+  } else {
+    const live = !check.pr && openPrs.map.get(key);
+    if (live) check = { ...check, level: "warn", can_create: false, pr: { number: live.number, url: live.url, state: "open" } };
+  }
   const pr = check.pr;
   const link = pr && pr.url && /^https:\/\//.test(pr.url) ? h("a", { href: pr.url, target: "_blank", rel: "noopener noreferrer" }, `PR ${pr.number} ↗`) : null;
   let text;
@@ -1038,9 +1057,19 @@ function checkLine(row, check, title, onChange) {
       if (made) { await refreshOpenPrs(); await onChange(); }
     } }, "Create PR")
     : null;
+  const busy = openPrs.refreshing.has(key);
+  const refresh = pr && pr.state === "open" && pr.number
+    ? h("button", { type: "button", class: "pr-refresh", disabled: busy,
+      "aria-label": `Refresh PR #${pr.number} status`,
+      "aria-busy": busy ? "true" : null,
+      title: `Refresh PR #${pr.number} status from GitHub`,
+      onclick: () => refreshPrStatus(check.repo, row.issue_id, check.base, pr.number) },
+      busy ? spinner() : h("span", { "aria-hidden": "true" }, "↻"))
+    : null;
   return h("li", { class: `pr-line ${check.level}`, title: `${check.repo}: ${check.message}` },
     prIcon(check.level),
     h("span", { class: "pr-line-text" }, h("strong", {}, ENV_LABEL[check.base] || check.base), " ", h("span", { class: "pr-base", title: `${check.repo}: PRs are checked against the ${check.base} branch` }, h("span", { "aria-hidden": "true" }, "→ "), h("code", { class: "br-chip into" }, check.base)), " ", text, link ? " · " : null, link),
+    refresh,
     create);
 }
 
@@ -1119,7 +1148,8 @@ async function openPr(repo, issue, title, base) {
       headers: { "X-Timeline-Desk": "1", "Content-Type": "application/json" },
       body: JSON.stringify({ repo, issue: String(issue), base, ...values }),
     });
-    toast(`Created PR ${made.number} into ${repo} ${base}.`);
+    toast(`Created PR ${made.number} into ${repo} ${base}${made.label ? ` with the ${made.label} label` : ""}.`);
+    for (const warning of made.warnings || []) toast(warning, true);
     return true;
   } catch (error) {
     toast(error.message, true);
@@ -1332,7 +1362,9 @@ function prDialog(draft) {
     h("div", { class: "pr-route" },
       h("div", { class: "pr-route-from" }, h("label", { for: "pr-branch" }, "From branch"), branch),
       h("span", { class: "pr-route-arrow", "aria-hidden": "true" }, "→"),
-      h("div", { class: "pr-route-to" }, h("label", {}, "Into branch"), h("code", { class: "br-chip into", title: `${draft.repo}: the PR goes into ${draft.base}` }, draft.base))),
+      h("div", { class: "pr-route-to" }, h("label", {}, "Into branch"), h("code", { class: "br-chip into", title: `${draft.repo}: the PR goes into ${draft.base}` }, draft.base)),
+      draft.label ? h("div", { class: "pr-route-to pr-route-label" }, h("label", {}, "Label"),
+        h("span", { class: "br-chip label", title: `The PR gets ${draft.repo}'s existing ${draft.label} label` }, draft.label)) : null),
     h("div", { class: "pr-grid" },
     h("div", { class: "pr-side" },
     h("div", { class: "pr-desc-head" }, h("label", { for: "pr-title" }, "Title")),
@@ -1501,7 +1533,19 @@ function people(subscribers) {
 
 let jiraStatuses = new Map();  // issue number -> column on the Jira board
 let jiraColumns = [];          // the board's columns, in order
+let jiraPrCreated = new Set(); // issue numbers whose card is marked "PR created" (only in a jiraPrColumns column)
+let jiraPrColumns = [];        // the columns whose cards can carry that flag: Ready for QA, Ready for Release
 const jiraStatus = (t) => jiraStatuses.get(String(t.issue_number)) || "";
+const jiraPr = (issue) => jiraPrCreated.has(String(issue)) && jiraPrColumns.includes(jiraStatuses.get(String(issue)));
+
+// The shared Jira cell's copy of the board (/api/jira/board; null when it could not be read).
+function useJiraBoard(board) {
+  const cards = board ? board.cards : [];
+  jiraStatuses = new Map(cards.map((c) => [String(c.issue_number), c.status]));
+  jiraPrCreated = new Set(cards.filter((c) => c.pr_created).map((c) => String(c.issue_number)));
+  jiraColumns = board ? board.statuses : [];
+  jiraPrColumns = board ? board.pr_statuses || [] : [];
+}
 
 const JIRA_HUES = [215, 40, 185, 270, 320, 5, 75, 140];  // spread apart so neighbouring columns never look alike
 const jiraHue = (status, columns) => { const i = columns.indexOf(status); return i < JIRA_HUES.length ? JIRA_HUES[i] : (i * 47) % 360; };
@@ -1518,14 +1562,19 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeJiraM
 window.addEventListener("resize", closeJiraMenu);
 window.addEventListener("hashchange", closeJiraMenu);
 
-// The "Move to" / "Add to board in" menu under a pencil button; onPick gets the chosen column.
-function openJiraMenu(anchor, issue, current, columns, onPick) {
+// The "Move to" / "Add to board in" menu under a pencil button; onPick gets the chosen column and whether the card is
+// marked "PR created". A column that can carry that flag (Ready for QA, Ready for Release) comes twice, side by side:
+// plain, and with "✓ PR created" (the same flag as the "PR created" pane on the Jira page).
+function openJiraMenu(anchor, issue, current, columns, onPick, currentPr = false, prColumns = []) {
+  const options = columns.flatMap((c) => (prColumns.includes(c) ? [[c, false], [c, true]] : [[c, false]]));
   jiraMenu = h("div", { class: "jira-menu", role: "menu", "data-issue": issue },
     h("p", { class: "note" }, current ? "Move to" : "Add to board in"),
-    columns.map((c) => h("button", {
-      type: "button", role: "menuitem", class: c === current ? "current" : "", style: `--sc:${jiraHue(c, columns)}`,
-      onclick: (e) => { e.preventDefault(); e.stopPropagation(); onPick(c); },
-    }, c)));
+    options.map(([c, pr]) => h("button", {
+      type: "button", role: "menuitem",
+      class: `${c === current && pr === Boolean(currentPr) ? "current" : ""}${prColumns.includes(c) ? (pr ? " pr-col with-pr" : " pr-col") : ""}`,
+      style: `--sc:${jiraHue(c, columns)}`, title: pr ? `${c}, with the PR created` : c,
+      onclick: (e) => { e.preventDefault(); e.stopPropagation(); onPick(c, pr); },
+    }, pr ? h("span", { class: "jira-opt" }, c, h("small", {}, "✓ PR created")) : c)));
   anchor.setAttribute("aria-expanded", "true");
   document.body.appendChild(jiraMenu);
   const box = anchor.getBoundingClientRect();
@@ -1538,7 +1587,7 @@ function openJiraMenu(anchor, issue, current, columns, onPick) {
 // and a pencil that moves the card, or adds the task to the board in the column you pick.
 function jiraStatusCell(t) {
   const issue = String(t.issue_number);
-  const cell = h("span", { class: "stage jira-cell" });
+  const cell = h("span", { class: "stage jira-cell", "data-issue": issue });
   const draw = () => {
     const status = jiraStatus(t);
     const edit = h("button", {
@@ -1552,28 +1601,39 @@ function jiraStatusCell(t) {
       },
     });
     if (status) {
+      const pr = jiraPr(issue);
       edit.appendChild(new DOMParser().parseFromString(PENCIL, "image/svg+xml").documentElement);
-      put(cell, h("span", { class: "pill status", style: `--sc:${jiraHue(status, jiraColumns)}`, title: status }, status), edit);
+      put(cell, h("span", { class: `pill status${pr ? " with-pr" : ""}`, style: `--sc:${jiraHue(status, jiraColumns)}`, title: pr ? `${status}, PR created` : status },
+        status, pr ? h("span", { class: "pill-pr" }, "✓ PR") : null), edit);
     } else {
       edit.classList.add("jira-addchip");  // a dash until the row is hovered, then a dashed "+ Add" chip
       put(edit, h("span", { class: "dash" }, "–"), h("span", { class: "add" }, "+ Add"));
       put(cell, edit);
     }
   };
-  const choose = async (status) => {
+  // A move says pr_created both ways, so picking plain Ready for QA on a card marked "PR created" clears the flag.
+  // Only the column change goes to the Jira bot; the flag is a local note.
+  const choose = async (status, pr = false) => {
     closeJiraMenu();
     const current = jiraStatus(t);
-    if (status === current) return;
+    if (status === current && pr === jiraPr(issue)) return;
     try {
-      if (current) await postJson(`/api/jira/cards/${encodeURIComponent(issue)}/move`, { status });
-      else await postJson("/api/jira/cards", { issues: [issue], status });
+      if (current) await postJson(`/api/jira/cards/${encodeURIComponent(issue)}/move`, { status, pr_created: pr });
+      else {
+        await postJson("/api/jira/cards", { issues: [issue], status });
+        if (pr) await postJson(`/api/jira/cards/${encodeURIComponent(issue)}/move`, { status, pr_created: true });
+      }
       jiraStatuses.set(issue, status);
+      if (pr) jiraPrCreated.add(issue); else jiraPrCreated.delete(issue);
       draw();
+      for (const other of document.querySelectorAll(".jira-cell")) if (other !== cell && other.dataset.issue === issue && other.redraw) other.redraw();
+      document.dispatchEvent(new CustomEvent("jira-status", { detail: { issue, status, pr } }));
     } catch (err) {
       toast(err.message, true);
     }
   };
-  const openMenu = (anchor) => openJiraMenu(anchor, issue, jiraStatus(t), jiraColumns, choose);
+  const openMenu = (anchor) => openJiraMenu(anchor, issue, jiraStatus(t), jiraColumns, choose, jiraPr(issue), jiraPrColumns);
+  cell.redraw = draw;
   draw();
   return cell;
 }
@@ -1604,9 +1664,7 @@ async function showTaskList(refresh) {
   listState.project = project.id;
   const boards = await getBoards();
   await Promise.all([loadWatched(), getWorkflows(refresh)]);
-  const jira = await api("/api/jira/board").catch(() => null);
-  jiraStatuses = new Map(jira ? jira.cards.map((c) => [String(c.issue_number), c.status]) : []);
-  jiraColumns = jira ? jira.statuses : [];
+  useJiraBoard(await api("/api/jira/board").catch(() => null));
   const body = h("div", { class: "mytasks" });
   put(view, body);
   const token = ++listToken;
@@ -1780,10 +1838,7 @@ async function showTask(issue, force) {
   await getPlanner().catch(() => null); // for the Timeline link of planner tasks
   const jiraBoard = await api("/api/jira/board").catch(() => null);
   const jiraCard = jiraBoard && jiraBoard.cards.find((c) => String(c.issue_number) === String(task.issue_id));
-  if (jiraBoard) {  // the shared Jira cell reads these
-    jiraStatuses = new Map(jiraBoard.cards.map((c) => [String(c.issue_number), c.status]));
-    jiraColumns = jiraBoard.statuses;
-  }
+  if (jiraBoard) useJiraBoard(jiraBoard);  // the shared Jira cell reads these
   const planned = cache.planner && Object.values(cache.planner.periods).flatMap((p) => p.tasks)
     .find((t) => String(t.issue_number) === String(task.issue_id));
   const link = planned && planned.url;
@@ -2994,7 +3049,7 @@ async function showJira() {
       : h("p", { class: "note" }, "Nothing moved on this page yet."));
   }
   function draw() {
-    jiraStatuses = new Map(cards.map((x) => [String(x.issue_number), x.status]));  // the shared Jira cell reads this
+    useJiraBoard({ ...data, cards });  // the shared Jira cell reads this
     const scrolled = [...board.children].map((col) => col.scrollTop);  // new columns would start at the top
     put(board, data.statuses.map(column));
     [...board.children].forEach((col, i) => { col.scrollTop = scrolled[i] || 0; });
@@ -3055,9 +3110,10 @@ const COVERAGE_SECTIONS = {
   qa_blocked: ["QA blocked", "QA found a problem. Every commit should still be on QA."],
   approved: ["QA approved", "Every commit should reach production."],
   live: ["Live", "Timeline says Live: every commit should be on production. Closed tickets are left out completely."],
-  unknown: ["Timeline status not read", "Nothing could be read from Timeline for these (it was unreachable, or it does not know the ticket). Only the code state is judged."],
+  unknown: ["Timeline status not read", "Timeline does not know this ticket. Only the code state is judged."],
 };
-const COVERAGE_SECTION_ORDER = ["dev", "qa", "qa_blocked", "approved", "live", "unknown"];
+// QA approved leads: those are the tickets about to go to production.
+const COVERAGE_SECTION_ORDER = ["approved", "dev", "qa", "qa_blocked", "live", "unknown"];
 const coverageView = { filter: "", selected: "", query: "", collapsed: { live: true } };
 const utc = (iso) => (iso ? `${iso}Z` : iso);
 const shortDate = (iso) => (iso ? String(iso).slice(0, 10) : "never");
@@ -3098,19 +3154,39 @@ function coverageChip(label, n, total, create) {
   const parts = [h("span", {}, label), h("strong", {}, `${n}/${total}`)];
   if (!create || n === total) return h("span", { class: `cov-chip ${tone}` }, parts);
   const missing = total - n;
-  const pr = openPrs.map.get(openPrKey(create.repo, create.issue, create.base));
+  const key = openPrKey(create.repo, create.issue, create.base);
+  const pr = openPrs.map.get(key);
+  const merged = !pr && openPrs.merged.get(key);
   if (!openPrs.loaded) {  // not known yet whether a PR is already open: no Create PR flash
     return h("span", { class: `cov-act checking ${tone}`, "aria-busy": "true", title: "Checking GitHub for an open PR…" },
       h("span", { class: "cov-act-info" }, h("span", {}, label), h("strong", {}, `${n}/${total}`)),
       h("span", { class: "cov-act-go" }, spinner(), h("span", { class: "cov-act-text" }, "Checking PRs…")));
   }
+  if (merged) {
+    const info = h("span", { class: "cov-act-info" }, h("span", {}, label), h("strong", {}, `${n}/${total}`));
+    const go = h("span", { class: "cov-act-go" }, h("span", { "aria-hidden": "true" }, "✓"),
+      h("span", { class: "cov-act-text" }, `PR #${merged.number} merged`));
+    const safe = merged.url && /^https:\/\//.test(merged.url);
+    return h(safe ? "a" : "span", { class: "cov-act pr-merged", href: safe ? merged.url : null, target: safe ? "_blank" : null, rel: safe ? "noopener noreferrer" : null,
+      title: `PR #${merged.number} into ${create.base} is merged. Click Check again to update commit status.` }, info, go);
+  }
   if (pr) {
+    const busy = openPrs.refreshing.has(key);
+    const checkedMs = openPrs.checkedAt.get(key);
+    const checkedNote = checkedMs ? ` (checked ${ago(new Date(checkedMs).toISOString())})` : "";
     const text = h("span", { class: "cov-act-text" }, `PR #${pr.number} open, not merged`);
     const go = h("span", { class: "cov-act-go" }, h("span", { "aria-hidden": "true" }, "✓"), text);
     const info = h("span", { class: "cov-act-info" }, h("span", {}, label), h("strong", {}, `${n}/${total}`));
     const safe = pr.url && /^https:\/\//.test(pr.url);
-    return h(safe ? "a" : "span", { class: `cov-act has-pr ${tone}`, href: safe ? pr.url : null, target: safe ? "_blank" : null, rel: safe ? "noopener noreferrer" : null,
-      title: `PR #${pr.number} into ${create.base} is open. It stays here until it is merged.` }, info, go);
+    const link = h(safe ? "a" : "span", { class: "cov-act-link", href: safe ? pr.url : null, target: safe ? "_blank" : null, rel: safe ? "noopener noreferrer" : null,
+      title: `PR #${pr.number} into ${create.base} is open${checkedNote}. It stays here until it is merged.` }, info, go);
+    const refresh = h("button", { type: "button", class: "cov-act-refresh", disabled: busy,
+      "aria-label": `Refresh PR #${pr.number} status`,
+      "aria-busy": busy ? "true" : null,
+      title: `Refresh PR #${pr.number} status from GitHub${checkedNote}` },
+      busy ? spinner() : h("span", { "aria-hidden": "true" }, "↻"));
+    refresh.addEventListener("click", () => refreshPrStatus(create.repo, create.issue, create.base, pr.number));
+    return h("span", { class: `cov-act has-pr ${tone}` }, link, refresh);
   }
   const button = h("button", { type: "button", class: `cov-act ${tone}`,
     title: `${missing} commit${missing === 1 ? " is" : "s are"} missing from ${create.env}. Create a PR in ${create.repo} into ${create.base}.` },
@@ -3165,6 +3241,76 @@ function coverageRepo(row, checks, ticket) {
         doneRows))));
 }
 
+// ---- the release date on Timeline's Roadmap ------------------------------------------------------------------
+// t.plan from the server (planned_release): {date, days, soon, state}. Shown on Coverage and Releases as a pill with the
+// date, how far off it is and where the ticket stands, coloured green (ready or out), amber (near and not ready),
+// red (the date passed, or QA blocked when it is near) or neutral.
+const PLAN_STATE = {
+  released: ["out", "It is on production: the release notes or the code say so."],
+  live: ["live", "Timeline says Live."],
+  late: ["date passed", "The date has passed and it is not on production."],
+  ready: ["ready", "QA approved: ready for this release."],
+  on_qa: ["on QA", "On QA (or waiting for QA to start), not QA approved yet."],
+  blocked: ["QA blocked", "QA found a problem: not ready."],
+  dev: ["not on QA", "Still before QA: not ready."],
+};
+const PLAN_DONE = ["released", "live"];
+// Days from today to the date, counted here so the label stays right after midnight (the report is built less often).
+function planDays(plan) {
+  const [y, m, d] = plan.date.split("-").map(Number);
+  const now = new Date();
+  return Math.round((Date.UTC(y, m - 1, d) - Date.UTC(now.getFullYear(), now.getMonth(), now.getDate())) / 86400000);
+}
+const planWhen = (days) => (days === 0 ? "today" : days === 1 ? "tomorrow" : days === -1 ? "yesterday" : days > 0 ? `in ${days} days` : `${-days} days ago`);
+function planTone(plan) {
+  if (["released", "live", "ready"].includes(plan.state)) return "ok";
+  return plan.state === "late" || plan.soon ? "warn" : "";
+}
+// Near and not ready, or passed: what the top bars point out.
+const planAttention = (t) => Boolean(t && t.plan && ["bad", "warn"].includes(planTone(t.plan)));
+const planDate = (iso, opts) => new Date(`${iso}T12:00:00`).toLocaleDateString("en-GB", opts || { day: "numeric", month: "short", year: "numeric" });
+const planLongDate = (iso) => planDate(iso, { weekday: "long", day: "numeric", month: "long", year: "numeric" });
+const planHint = (plan) => `Release date on Timeline's Roadmap: ${planLongDate(plan.date)}. ${(PLAN_STATE[plan.state] || ["", ""])[1]}`;
+// "Release 15 Dec 2026 · in 4 days · ready", next to Timeline and Jira in a ticket's header.
+function planChip(plan) {
+  if (!plan) return null;
+  const [word] = PLAN_STATE[plan.state] || [plan.state];
+  return h("span", { class: "cov-status", title: planHint(plan) },
+    h("span", { class: "note" }, "Release"),
+    h("span", { class: `plan-pill ${planTone(plan)}` }, planDate(plan.date), PLAN_DONE.includes(plan.state) ? null : ` · ${planWhen(planDays(plan))}`, ` · ${word}`));
+}
+// The line under a ticket's header: when it is planned for production and what that means for it now. Left out when a
+// flag already says it (the date passed, or it is near and not ready).
+function planNote(t) {
+  const plan = t && t.plan;
+  if (!plan || [...(t.flags || []), ...(plan.flags || [])].some((f) => String(f.key).startsWith("release_"))) return null;
+  const days = planDays(plan);
+  const when = `${planLongDate(plan.date)}${PLAN_DONE.includes(plan.state) ? "" : ` (${planWhen(days)})`}`;
+  const now = {
+    released: "It is on production.", live: "Timeline says Live.",
+    late: "The date has passed and it is not on production yet.",
+    ready: "QA approved: ready to go with that release, so not being on production yet is expected.",
+    on_qa: "On QA, not QA approved yet.", blocked: "QA blocked: not ready yet.", dev: "Still before QA: not ready yet.",
+  }[plan.state] || "";
+  return h("p", { class: `plan-note ${planTone(plan)}` }, h("span", { class: "plan-note-mark", "aria-hidden": "true" }, "▸"),
+    h("span", {}, h("strong", {}, "Release date "), `on Timeline's Roadmap: ${when}. ${now}`));
+}
+
+// The short form for list rows.
+function planTag(plan) {
+  if (!plan) return null;
+  return h("span", { class: `plan-tag ${planTone(plan)}`, title: planHint(plan) }, "Release ", planDate(plan.date, { day: "numeric", month: "short" }));
+}
+// The next planned release among the tickets: {date, tickets, ready}, and how many dates passed without a release.
+function nextPlanned(tickets) {
+  const open = tickets.filter((t) => t.plan && !PLAN_DONE.includes(t.plan.state));
+  const late = open.filter((t) => t.plan.state === "late");
+  const dates = [...new Set(open.filter((t) => t.plan.state !== "late").map((t) => t.plan.date))].sort();
+  if (!dates.length) return { next: null, late };
+  const on = open.filter((t) => t.plan.date === dates[0]);
+  return { next: { date: dates[0], tickets: on, ready: on.filter((t) => t.plan.state === "ready").length }, late };
+}
+
 const COVERAGE_STAGE = { "before qa": "Before QA", "in qa": "In QA", "qa blocked": "QA blocked", "qa approved": "QA approved", live: "Live" };
 const COVERAGE_FLAG_TONE = { missing: "overdue", warn: "soon" };
 const hasFlags = (t) => Boolean(t.flags && t.flags.length);
@@ -3172,37 +3318,97 @@ const hasFlags = (t) => Boolean(t.flags && t.flags.length);
 const COVERAGE_PROD_BASE = { "duell-admin": "master" };
 
 // Open PRs into the release branches, so a PR made from here keeps its number on the chip until it is merged.
-const openPrs = { map: new Map(), report: null, results: null, loaded: false };
+const openPrs = { map: new Map(), merged: new Map(), closed: new Set(), checkedAt: new Map(), refreshing: new Set(), report: null, results: null, loaded: false };
 const spinner = () => h("span", { class: "cov-spin", role: "img", "aria-label": "Loading" });
 const openPrKey = (repo, issue, base) => `${repo}|${issue}|${base}`;
+function redrawPrViews() {
+  if (openPrs.report && openPrs.results && openPrs.results.isConnected) renderCoverage(openPrs.report, openPrs.results);
+  fillGuardSlots();
+}
 async function refreshOpenPrs() {
   try {
     const { prs } = await api("/api/pr/open");
     openPrs.map = new Map(prs.filter((p) => p.issue).map((p) => [openPrKey(p.repo, p.issue, p.base), p]));
+    // A newly open PR for the same slot supersedes an earlier refreshed merged/closed state.
+    for (const key of openPrs.map.keys()) {
+      openPrs.merged.delete(key);
+      openPrs.closed.delete(key);
+    }
   } catch { /* without gh the chips just offer Create PR */ }
   openPrs.loaded = true;
-  if (openPrs.report && openPrs.results && openPrs.results.isConnected) renderCoverage(openPrs.report, openPrs.results);
-  fillGuardSlots();
+  redrawPrViews();
+}
+async function refreshPrStatus(repo, issue, base, number) {
+  const key = openPrKey(repo, issue, base);
+  if (openPrs.refreshing.has(key)) return null;
+  openPrs.refreshing.add(key);
+  redrawPrViews();
+  try {
+    const pr = await api(`/api/pr/status?repo=${encodeURIComponent(repo)}&number=${encodeURIComponent(number)}`);
+    openPrs.checkedAt.set(key, Date.now());
+    const entry = { ...pr, repo, base, issue: String(issue) };
+    if (pr.state === "merged") {
+      openPrs.map.delete(key);
+      openPrs.closed.delete(key);
+      openPrs.merged.set(key, entry);
+      toast(`PR #${pr.number} is merged. Click Check again to update commit status.`);
+    } else if (pr.state === "closed") {
+      openPrs.map.delete(key);
+      openPrs.merged.delete(key);
+      openPrs.closed.add(key);
+      toast(`PR #${pr.number} was closed without merging.`);
+    } else {
+      openPrs.merged.delete(key);
+      openPrs.closed.delete(key);
+      openPrs.map.set(key, entry);
+      toast(`PR #${pr.number} is still open.`);
+    }
+    return entry;
+  } catch (error) {
+    toast(error.message, true);
+    return null;
+  } finally {
+    openPrs.refreshing.delete(key);
+    redrawPrViews();
+  }
 }
 
-function coverageTicket(t, checks) {
+function coverageTicket(t, checks, actions = {}) {
   const [label, baseTone, hint] = COVERAGE_STATE[t.state] || [t.state, "", ""];
   const tone = t.section === "dev" && t.state !== "dropped" ? "" : baseTone;  // not being on QA yet is normal in development
-  return h("section", { class: `card cov-card ${t.state}${hasFlags(t) ? " flagged" : ""}`, "data-issue": t.issue },
+  return h("section", { class: `card cov-card cov-ticket ${t.state}${hasFlags(t) && !t.ignored ? " flagged" : ""}${t.ignored ? " ignored" : ""}`, "data-issue": t.issue },
     h("div", { class: "cov-head" },
       h("a", { class: "issue", href: `#/task/${t.issue}` }, `#${t.issue}`),
-      h("span", { class: "cov-title note", title: t.title }, t.title),
+      h("span", { class: "cov-title note", title: t.title }, t.title || (t.ignored && t.ignored.title)),
       openInTimeline(t.issue, t.url),
-      h("span", { class: `badge ${tone}`, title: hint }, label),
+      t.absent ? null : h("span", { class: `badge ${tone}`, title: hint }, label),
+      // Coverage's own ignore list (not the Releases page's); rare, so it sits in the ⋯ menu as on Releases.
+      actions.ignore && !t.ignored ? moreButton("More actions for this ticket", [["Ignore on this page",
+        "Not a real problem: take it off this page's groups and counts. It is kept under Ignored.", () => actions.ignore(t)]]) : null,
       h("span", { class: "cov-statuses" },
         t.timeline ? h("span", { class: "cov-status", title: "Where the task is in Timeline" },
           h("span", { class: "note" }, "Timeline"), h("span", { class: "cov-stage" }, COVERAGE_STAGE[t.timeline.release_state] || t.timeline.release_state || "Unknown")) : null,
+        planChip(t.plan),
         jiraColumns.length ? h("span", { class: "cov-jira", title: "Status on the Jira board. The pencil moves the card or adds the ticket to the board." },
           h("span", { class: "note" }, "Jira"), jiraStatusCell({ issue_number: t.issue })) : null),
       t.unread && t.unread.length ? h("span", { class: "note", title: "These repos could not be read, so the ticket may be incomplete." }, `not read: ${t.unread.join(", ")}`) : null),
+    ignoreBar(t, actions, "Not among the tickets the last check listed: closed in Timeline, old and fully on production, or no longer subscribed."),
+    planNote(t),
     hasFlags(t) ? h("ul", { class: "cov-flags" }, t.flags.map((f) =>
       h("li", { class: `cov-flag ${f.level}` }, h("span", { class: `badge ${COVERAGE_FLAG_TONE[f.level] || ""}` }, f.level === "missing" ? "Mismatch" : "Check"), " ", f.text))) : null,
     Object.values(t.repos).map((row) => coverageRepo(row, checks, t)));
+}
+
+// Coverage's info chips for the Roadmap: the next planned release date and the dates that passed without a release.
+function planInfo(tickets) {
+  const { next, late } = nextPlanned(tickets);
+  return [
+    next ? ["Next release", `${planDate(next.date, { weekday: "short", day: "numeric", month: "short" })} · ${plural(next.tickets.length, "ticket")}`,
+      `Planned on Timeline's Roadmap for ${planLongDate(next.date)} (${planWhen(planDays(next))}): ${next.tickets.map((t) => `#${t.issue}`).join(", ")}. ${next.ready} QA approved.`,
+      next.tickets.some(planAttention) ? "warn" : ""] : null,
+    late.length ? [`${plural(late.length, "release date")} passed`, late.map((t) => `#${t.issue}`).join(", "),
+      "The release date on Timeline's Roadmap has passed and these are not on production.", "bad"] : null,
+  ];
 }
 
 // Needs attention = Timeline and the code disagree (the server's flags) or a commit was dropped.
@@ -3219,13 +3425,17 @@ function coverageBadge(t) {
 }
 
 function coverageRow(t, selected, pick) {
+  const ig = t.ignored;
   const row = h("div", { class: `cov-li${selected ? " sel" : ""}`, role: "option", tabindex: selected ? "0" : "-1", "aria-selected": String(selected), "data-issue": t.issue },
-    h("span", { class: `cov-dot s-${t.section || "unknown"}` }),
+    h("span", { class: `cov-dot ${ig ? "n-ignored" : `s-${t.section || "unknown"}`}` }),
     h("span", { class: "cov-li-num" }, `#${t.issue}`),
     h("span", { class: "cov-li-main" },
-      h("span", { class: "cov-li-title", title: t.title }, t.title),
-      rail(t.timeline && t.timeline.stages ? { stages: t.timeline.stages } : null)),  // Timeline's stage rail, as on the other pages
-    coverageBadge(t));
+      h("span", { class: "cov-li-title", title: t.title }, t.title || (ig && ig.title) || "(no title)"),
+      ig ? h("span", { class: "rel-ig-why", title: ig.note || "" }, ig.note || "No reason given", " · ", dayMonth(ig.ignored_at))
+        : h("span", { class: "cov-li-line" },
+          rail(t.timeline && t.timeline.stages ? { stages: t.timeline.stages } : null),  // Timeline's stage rail, as on the other pages
+          planTag(t.plan))),
+    t.absent ? null : coverageBadge(t));
   row.addEventListener("click", () => pick(String(t.issue), false));
   row.addEventListener("keydown", (event) => {
     if (event.key === "Enter" || event.key === " ") { event.preventDefault(); pick(String(t.issue), false); }
@@ -3233,24 +3443,55 @@ function coverageRow(t, selected, pick) {
   return row;
 }
 
+function timelineErrorSummary(raw) {
+  const text = String(raw || "").trim();
+  if (/401|403|authentication|credentials|token/i.test(text)) {
+    return { title: "Timeline authentication failed", detail: "Your Timeline credentials were rejected or have expired." };
+  }
+  if (/remotedisconnected|connection aborted|connectionerror|max retries|failed to establish|timed out|timeout|unreachable|refused|reset/i.test(text)) {
+    return { title: "Could not connect to Timeline", detail: "Timeline closed the connection or could not be reached." };
+  }
+  return { title: "Timeline could not be read", detail: "Timeline returned an unexpected error." };
+}
+
+function timelineErrorState(raw, onRetry, subject) {
+  const { title, detail } = timelineErrorSummary(raw);
+  const details = String(raw || "").trim();
+  const retry = onRetry ? h("button", { type: "button", class: "btn ghost", onclick: onRetry }, "Try again") : null;
+  return h("section", { class: "cov-error-state", role: "alert" },
+    h("h3", {}, title),
+    h("p", { class: "note" }, `${detail} ${subject} is not shown because nothing is assumed from incomplete data. Everything will be re-fetched automatically the next time you open this page.`),
+    retry ? h("div", { class: "cov-error-actions" }, retry) : null,
+    details ? h("details", { class: "cov-error-details" },
+      h("summary", {}, "Technical details"),
+      h("pre", {}, details)) : null);
+}
+
 function renderCoverage(report, results) {
   openPrs.report = report;
   openPrs.results = results;
+  if (report.timeline_error) {
+    if (coverageView.info) put(coverageView.info);
+    if (coverageView.tiles) put(coverageView.tiles);
+    put(results, timelineErrorState(report.timeline_error, coverageView.retry, "Release coverage"));
+    return;
+  }
   const tickets = report.tickets;
+  const ignored = report.ignored || [];  // Coverage's own ignore list, already taken out of `tickets` by the server
   const left = report.hidden ? report.hidden.closed + report.hidden.retired : 0;
   const sectionOf = (t) => t.section || "unknown";
   const info = [
     report.authors && report.authors.length ? ["Your commits as", report.authors.join(", ")] : null,
     report.subscribed_only ? ["Only tickets", "you are subscribed to"] : null,
     left ? [`${left} left out`, "closed or fully on production", report.hidden ? `${report.hidden.closed} closed in Timeline (left out for good), ${report.hidden.retired} old and fully on production (back when you commit something newer)` : ""] : null,
+    ...planInfo(tickets),
   ].filter(Boolean);
   const head = [
     Object.entries(report.errors || {}).map(([repo, message]) => h("p", { class: "error", role: "alert" }, `${repo} could not be read: ${message}`)),
-    report.timeline_error ? h("p", { class: "error", role: "alert" }, `Timeline could not be read, so titles, sections and status checks are missing: ${report.timeline_error}`) : null,
   ];
   // The info chips sit in the top bar, next to Check again.
-  if (coverageView.info) put(coverageView.info, info.map(([a1, b1, hint]) => h("span", { class: "cov-info-chip", title: hint || "" }, a1, " ", h("strong", {}, b1))));
-  if (!tickets.length) {
+  if (coverageView.info) put(coverageView.info, info.map(([a1, b1, hint, tone]) => h("span", { class: `cov-info-chip${tone ? ` ${tone}` : ""}`, title: hint || "" }, a1, " ", h("strong", {}, b1))));
+  if (!tickets.length && !ignored.length) {
     if (coverageView.tiles) put(coverageView.tiles);
     put(results, head, h("p", { class: "cov-empty" }, "No tickets found in the last 12 months of your commits."));
     return;
@@ -3263,13 +3504,20 @@ function renderCoverage(report, results) {
   search.value = coverageView.query;
   const attention = tickets.filter(coverageAttention);
   const tileDefs = [["attention", "Needs attention", attention.length],
-    ...COVERAGE_SECTION_ORDER.map((key) => [key, COVERAGE_SECTIONS[key][0], tickets.filter((t) => sectionOf(t) === key).length]).filter((d) => d[2])];
+    ...COVERAGE_SECTION_ORDER.map((key) => [key, COVERAGE_SECTIONS[key][0], tickets.filter((t) => sectionOf(t) === key).length]).filter((d) => d[2]),
+    ...(ignored.length ? [["ignored", "Ignored", ignored.length]] : [])];
+  if (coverageView.filter && !tileDefs.some(([key]) => key === coverageView.filter)) coverageView.filter = "";  // its tile is gone
 
   // Groups shown in the list: the filter picks one (or none = all); attention tickets lead and are not repeated below.
   function groups() {
     const q = coverageView.query.trim().toLowerCase().replace(/^#/, "");
     const match = (t) => !q || String(t.issue).includes(q) || String(t.title || "").toLowerCase().includes(q);
     const f = coverageView.filter;
+    // Ignored tickets are only listed under their own tile, never in the groups.
+    if (f === "ignored") {
+      const shown = ignored.filter((t) => match(t) || String(t.ignored.note).toLowerCase().includes(q));
+      return shown.length ? [["ignored", "Ignored", shown]] : [];
+    }
     const out = [];
     if (!f || f === "attention") out.push(["attention", "Needs attention", tickets.filter((t) => coverageAttention(t) && match(t))]);
     for (const key of COVERAGE_SECTION_ORDER) {
@@ -3278,7 +3526,31 @@ function renderCoverage(report, results) {
     }
     return out.filter((g) => g[2].length);
   }
-  const folded = (key) => key !== "attention" && Boolean(coverageView.collapsed[key]) && !coverageView.filter && !coverageView.query.trim();
+  const folded = (key) => key !== "attention" && key !== "ignored" && Boolean(coverageView.collapsed[key]) && !coverageView.filter && !coverageView.query.trim();
+
+  // Both answer with the report as the page shows it, Coverage's ignore list applied; nothing is rebuilt.
+  const actions = {
+    ignore: async (t) => {
+      const note = await askDialog({
+        title: `Ignore #${t.issue} on this page?`,
+        text: "It leaves Needs attention, the stage groups and the counts on this page; the Releases page keeps its own list. Nothing changes in Timeline or git, and the check still reads it; it is kept under Ignored, where you can bring it back.",
+        label: "Why (optional, for later)", placeholder: "e.g. the missing commits were reverted", ok: "Ignore",
+      });
+      if (note === null) return;
+      try {
+        const { report: next } = await postJson("/api/coverage/ignore", { issue: t.issue, note, title: t.title || "" });
+        if (next) renderCoverage(next, results);
+        toast(`#${t.issue} is ignored on this page. It is listed under Ignored.`);
+      } catch (error) { toast(error.message, true); }
+    },
+    unignore: async (t) => {
+      try {
+        const { report: next } = await api(`/api/coverage/ignore/${encodeURIComponent(t.issue)}`, { method: "DELETE", headers: writeHeaders });
+        if (next) renderCoverage(next, results);
+        toast(`#${t.issue} is back on the page.`);
+      } catch (error) { toast(error.message, true); }
+    },
+  };
 
   function draw(focus) {
     const shown = groups();
@@ -3293,6 +3565,9 @@ function renderCoverage(report, results) {
     put(list, shown.length ? shown.flatMap(([key, label, items]) => [
       key === "attention"
         ? h("div", { class: "cov-gh attn" }, label, h("span", { class: "count" }, items.length))
+        : key === "ignored"
+        ? h("div", { class: "cov-gh", title: "Tickets you took off this page (its own list, not the Releases page's). Click one to see why or to bring it back." },
+          h("span", { class: "cov-dot n-ignored" }), label, h("span", { class: "count" }, items.length))
         : (() => {
           const gh = h("button", { type: "button", class: "cov-gh", title: COVERAGE_SECTIONS[key][1], "aria-expanded": String(!folded(key)) },
             h("span", { class: `cov-dot s-${key}` }), label, h("span", { class: "count" }, items.length), h("span", { class: "cov-fold" }, folded(key) ? "▸" : "▾"));
@@ -3304,9 +3579,11 @@ function renderCoverage(report, results) {
           return gh;
         })(),
       ...(folded(key) ? [] : items.map((t) => coverageRow(t, String(t.issue) === coverageView.selected, pick))),
-    ]) : h("p", { class: "cov-empty" }, "No tickets match."));
-    const current = tickets.find((t) => String(t.issue) === coverageView.selected);
-    put(detail, current ? [coverageTicket(current, report.checks), h("p", { class: "note cov-stage-hint" }, (COVERAGE_SECTIONS[sectionOf(current)] || [])[1] || "")] : null);
+    ]) : h("p", { class: "cov-empty" }, tickets.length || coverageView.query.trim() ? "No tickets match."
+      : "Every ticket is ignored on this page. Pick Ignored to see them."));
+    const current = (coverageView.filter === "ignored" ? ignored : tickets).find((t) => String(t.issue) === coverageView.selected);
+    put(detail, current ? [coverageTicket(current, report.checks, actions),
+      current.absent ? null : h("p", { class: "note cov-stage-hint" }, (COVERAGE_SECTIONS[sectionOf(current)] || [])[1] || "")] : null);
     if (focus) { const on = list.querySelector('[aria-selected="true"]'); if (on) on.focus(); }
   }
   function pick(issue, focus) { coverageView.selected = issue; draw(focus); }
@@ -3382,23 +3659,31 @@ function coverageProgress(title = "Checking release coverage",
 }
 
 async function checkCoverage(results, stamp, button, force) {
+  coverageView.retry = () => checkCoverage(results, stamp, button, true);
   button.disabled = true;
   openPrs.loaded = false;
   let progress = null;
+  let hadReport = false;
   try {
     let { report, step, log } = await api("/api/coverage");
-    if (report) {
+    const valid = Boolean(report && !report.timeline_error);
+    if (valid) {
+      hadReport = true;
       renderCoverage(report, results);
       setStamp(stamp, report.generated_at, utc);
+      refreshOpenPrs();
     }
-    refreshOpenPrs();
-    const stale = !report || Date.now() - new Date(utc(report.generated_at)).getTime() > COVERAGE_STALE_MS;
+    const stale = !valid || Date.now() - new Date(utc(report.generated_at)).getTime() > COVERAGE_STALE_MS;
     if (force || stale) {
       stamp.textContent = "";
       // Every rebuild shows its steps, also the one the page starts by itself (no report yet, or an old one).
       progress = coverageProgress();
       if (step) progress.update(log);  // a rebuild already running (the startup check): its steps so far
-      if (!report) put(results, loader("Reading git in both repositories…"));
+      if (!valid) {
+        if (coverageView.info) put(coverageView.info);
+        if (coverageView.tiles) put(coverageView.tiles);
+        put(results, loader("Reading git in both repositories…"));
+      }
       const poll = setInterval(async () => {
         try {
           const { log } = await api("/api/coverage");
@@ -3410,16 +3695,32 @@ async function checkCoverage(results, stamp, button, force) {
       } finally {
         clearInterval(poll);
       }
-      renderCoverage(report, results);
-      setStamp(stamp, report.generated_at, utc);
-      refreshOpenPrs();
-      if (progress) progress.done((await api("/api/coverage").catch(() => ({}))).log, report);
+      openPrs.merged.clear();
+      openPrs.closed.clear();
+      openPrs.checkedAt.clear();
+      const latestLog = (await api("/api/coverage").catch(() => ({}))).log;
+      if (report && report.timeline_error) {
+        stamp.textContent = "";
+        renderCoverage(report, results);
+        if (progress) progress.fail(latestLog, timelineErrorSummary(report.timeline_error).title);
+      } else {
+        renderCoverage(report, results);
+        setStamp(stamp, report.generated_at, utc);
+        refreshOpenPrs();
+        if (progress) progress.done(latestLog, report);
+      }
     }
   } catch (error) {
     if (progress) progress.fail((await api("/api/coverage").catch(() => ({}))).log, error.message);
     stamp.textContent = "";
     for (const old of results.querySelectorAll(".page-loading")) old.remove();
-    results.prepend(h("p", { class: "error", role: "alert" }, error.message));
+    if (!hadReport) {
+      if (coverageView.info) put(coverageView.info);
+      if (coverageView.tiles) put(coverageView.tiles);
+      put(results, timelineErrorState(error.message, coverageView.retry, "Release coverage"));
+    } else {
+      results.prepend(h("p", { class: "error", role: "alert" }, error.message));
+    }
   } finally {
     button.disabled = false;
   }
@@ -3428,9 +3729,7 @@ async function checkCoverage(results, stamp, button, force) {
 async function showCoverage(force) {
   const view = currentView();
   // The Jira board's columns and the column each ticket is in; without the board the Jira control is left out.
-  const jira = await api("/api/jira/board").catch(() => null);
-  jiraStatuses = new Map(jira ? jira.cards.map((c) => [String(c.issue_number), c.status]) : []);
-  jiraColumns = jira ? jira.statuses : [];
+  useJiraBoard(await api("/api/jira/board").catch(() => null));
   const results = h("div", { id: "coverage-results" });
   const stamp = h("span", { class: "stamp" });
   const check = h("button", { type: "button", class: "btn ghost" }, "Check again");
@@ -3445,8 +3744,9 @@ async function showCoverage(force) {
 
 // ---- releases: the GitHub release notes, and where my tickets stand by them ----------------------------
 // Built by release_notes.py from the GitHub releases of both repos (QA pre-releases and production releases)
-// and Timeline. Read only: it only shows. Three tabs: Mismatches (where the notes and Timeline disagree),
-// Release notes and My tickets, each a list on the left and the picked item on the right.
+// and Timeline. Read only, apart from the ignore list and the Jira chip (the Task page's control). Four tabs:
+// Mismatches (where the notes and Timeline disagree), Release notes, My tickets and Ignored, each a list on
+// the left and the picked item on the right.
 const RELEASES_STALE_MS = 30 * 60 * 1000;
 const NOTE_STATE = {
   dropped: ["Dropped", "overdue", "Listed in a QA release, missing from a newer QA release and in no production release since: neither on QA nor on production."],
@@ -3454,7 +3754,9 @@ const NOTE_STATE = {
   released: ["Released", "ok", "Listed in a production release, and in no QA release after it."],
   none: ["No note", "", "No release note of the period lists it."],
 };
-const NOTE_FLAG = { missing: ["Mismatch", "overdue"], warn: ["Check", "soon"], info: ["Long on QA", ""] };
+const NOTE_FLAG = { missing: ["Mismatch", "overdue"], warn: ["Check", "soon"], wait: ["Waiting for QA", "wait"], info: ["Long on QA", ""] };
+// Only these make a ticket a mismatch: `wait` (on QA, Timeline waits for a tester to start QA) and `info` are not ours to fix.
+const NOTE_LOUD = ["missing", "warn"];
 const NOTE_GROUPS = [
   ["attention", "Mismatch with Timeline", "The release notes and Timeline disagree."],
   ["dropped", "Dropped", NOTE_STATE.dropped[2]],
@@ -3466,6 +3768,7 @@ const NOTE_GROUPS = [
 const MISMATCH_GROUPS = [
   ["missing", "Mismatch", "The release notes and Timeline clearly disagree, or the ticket is neither on QA nor on production."],
   ["warn", "Check", "Probably a stage nobody updated, or a ticket that is meant to come back: worth a look."],
+  ["wait", "Waiting for QA", "On the QA server, development and testing done: Timeline says QA pending until a tester starts QA. Nothing to do on our side."],
   ["info", "Long on QA, not on production yet", "On QA through 3 QA releases or for 14 days or more, without a production release."],
 ];
 const KIND_LABEL = { qa: "QA", prod: "Production" };
@@ -3481,26 +3784,58 @@ const releasesView = (() => {
     query: "", selected: "", ticket: "", flagged: "", ignoredSel: "", collapsed: { none: true }, ignored: new Map(),
   };
 })();
-const worstFlag = (t) => ["missing", "warn", "info"].find((l) => (t.flags || []).some((f) => f.level === l)) || null;
+const worstFlag = (t) => ["missing", "warn", "wait", "info"].find((l) => (t.flags || []).some((f) => f.level === l)) || null;
 // A ticket's Timeline page: its own URL when it is one of yours, else the report's one-board template (ticket_url).
 const releaseTicketUrl = (issue, t) => (t && t.url) || timelineUrls.get(String(issue))
   || (releasesView.ticketUrl && /^\d+$/.test(String(issue)) ? releasesView.ticketUrl.replace("{issue}", String(issue)) : null);
-const releaseKey = (r) => `${r.repo}|${r.tag}`;
-const noteAttention = (t) => Boolean(t && (t.flags || []).some((f) => f.level !== "info"));
+// A draft's tag is not taken yet (another draft or the published release can carry it), so a draft goes by its id.
+const releaseKey = (r) => (r.draft ? `${r.repo}|draft:${r.id}` : `${r.repo}|${r.tag}`);
+const noteAttention = (t) => Boolean(t && (t.flags || []).some((f) => NOTE_LOUD.includes(f.level)));
+// The mark between the Notes and Timeline pills: ≠ they disagree, ≈ on QA while Timeline waits for QA to start,
+// · they agree (long on QA, only on the Mismatches list).
+const NOTE_VS = {
+  missing: ["≠", "The release notes and Timeline disagree"],
+  warn: ["≠", "The release notes and Timeline disagree"],
+  wait: ["≈", "The code is on the QA server; Timeline waits for a tester to start QA"],
+  info: ["·", "Agree, but long on QA"],
+};
+function noteVs(t, withInfo = false) {
+  const level = t && worstFlag(t);
+  if (!level || (level === "info" && !withInfo)) return null;
+  return h("span", { class: `rel-vs ${level}`, title: NOTE_VS[level][1] }, NOTE_VS[level][0]);
+}
 const dayMonth = (iso) => {
   const d = new Date(iso);
   return Number.isNaN(d.getTime()) ? "" : d.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
 };
+// A draft is not published: it goes by the day in its name (the release it is prepared for), else the day it was created.
+const releaseDay = (r) => (r.draft ? (r.planned_for ? planDate(r.planned_for) : dayMonth(r.created_at)) : dayMonth(r.published_at));
+const DRAFT_HINT = "A draft on GitHub: not published yet. Where a ticket stands (On QA, Released, Dropped) is judged by published releases only; the draft being prepared does explain checks, since the team deploys first and publishes the note after.";
+// The newest draft of a repository and kind is the release being prepared (`upcoming`); older ones are leftovers.
+const draftWhy = (d) => (d.upcoming ? "The release being prepared: a ticket it lists is not flagged for what it will publish."
+  : "An older draft (a newer one exists, or its tag is published): it explains no check.");
+const draftPill = () => h("span", { class: "rel-draft-pill", title: DRAFT_HINT }, "Draft");
+// On a ticket row: the drafts that name it (the release being prepared).
+function draftTag(t) {
+  const drafts = (t && t.drafts) || [];
+  if (!drafts.length) return null;
+  return h("span", { class: "rel-draft-tag", title: drafts.map((d) => `${d.repo}: draft ${KIND_LABEL[d.kind].toLowerCase()} release ${d.tag}${d.planned_for ? ` for ${planDate(d.planned_for)}` : ""}`).join("\n") },
+    "In draft", drafts.length > 1 ? ` ×${drafts.length}` : "");
+}
 function saveReleasesView() {
   savePref("releases.view", { mode: releasesView.mode, repo: releasesView.repo, kind: releasesView.kind, mine: releasesView.mine });
 }
 
 // Timeline's stage and the notes' state as coloured pills, so the two sides of a mismatch stand out.
 const STAGE_TONE = { "before qa": "dev", "in qa": "qa", "qa blocked": "blocked", "qa approved": "approved", live: "live" };
+// Timeline's own stage name follows in brackets when it says more than the release state: Before QA (QA pending).
 function stagePill(status) {
   const stage = status && status.release_state;
-  return h("span", { class: `rel-pill st-${STAGE_TONE[stage] || "unknown"}`, title: "Where the task is in Timeline" },
-    status ? COVERAGE_STAGE[stage] || stage || "Unknown" : "Not read");
+  const label = status ? COVERAGE_STAGE[stage] || stage || "Unknown" : "Not read";
+  const detail = String((status && status.stage_status) || "").trim();
+  const more = detail && detail.toLowerCase() !== label.toLowerCase();
+  return h("span", { class: `rel-pill st-${STAGE_TONE[stage] || "unknown"}`, title: more ? `Where the task is in Timeline: ${detail}` : "Where the task is in Timeline" },
+    label, more ? h("span", { class: "rel-pill-sub" }, ` (${detail})`) : null);
 }
 
 function notePill(state) {
@@ -3512,6 +3847,118 @@ function stageChip(status) {
   if (!status) return null;
   return h("span", { class: "cov-status", title: "Where the task is in Timeline" }, h("span", { class: "note" }, "Timeline"), stagePill(status));
 }
+
+// The ticket's column on the Jira board, with the pencil that moves it or adds it (the Task page's control).
+// Left out when the board could not be read.
+function jiraChip(issue) {
+  if (!jiraColumns.length) return null;
+  return h("span", { class: "cov-jira", title: "Status on the Jira board. The pencil moves the card or adds the ticket to the board." },
+    h("span", { class: "note" }, "Jira"), jiraStatusCell({ issue_number: issue }));
+}
+
+const JIRA_ON_QA = "On QA";  // the Jira column of the tickets on the QA server; the columns after it have passed QA
+
+// Per repository: your tickets in its current QA release against the Jira board. A QA release keeps listing a
+// ticket until it goes to production, so a card On QA or in a later column (Ready for Release, Done) agrees with
+// it: QA is done or under way. Only a card still before On QA (or not on the board) differs (`behindQa`). The
+// other way round, a card in the On QA column itself that no current QA release lists differs (`notListed`): it
+// counts against the repositories whose notes list it, or every repository when no note does. Another ticket of
+// the note whose card is On QA or later counts on both sides.
+function qaJiraSync(report) {
+  const qaAt = jiraColumns.indexOf(JIRA_ON_QA);
+  if (qaAt < 0) return new Map();
+  const current = (report.releases || []).filter((r) => r.kind === "qa" && r.current);
+  const pastQa = (issue) => jiraStatuses.has(issue) && jiraColumns.indexOf(jiraStatuses.get(issue)) >= qaAt;
+  const reached = [...jiraStatuses.keys()].filter(pastQa);
+  const onQa = [...jiraStatuses].filter(([, status]) => status === JIRA_ON_QA).map(([issue]) => issue);
+  const listed = new Set(current.flatMap((r) => r.tickets.map(String)));
+  const rows = new Map([...(report.tickets || []), ...(report.ignored || [])].map((t) => [String(t.issue), t]));
+  const notesRepos = (issue) => Object.keys((rows.get(issue) || {}).repos || {});
+  return new Map(current.map((r) => {
+    const inNote = new Set(r.tickets.map(String));
+    const release = [...new Set([...r.mine.map(String), ...reached.filter((i) => inNote.has(i))])];
+    const strays = onQa.filter((i) => !listed.has(i) && (!notesRepos(i).length || notesRepos(i).includes(r.repo)));
+    return [r.repo, {
+      release: r, inRelease: release.length, pastQa: release.filter(pastQa).length + strays.length,
+      behindQa: release.filter((i) => !pastQa(i)),
+      notListed: strays,
+    }];
+  }));
+}
+
+// The QA server line in the top bar: per repository its newest QA release (what QA is testing now) and
+// whether the Jira board's On QA column holds the same tickets. qaServerProblems lists, under the bar and only
+// when something differs, each ticket that does, with the Jira pencil.
+function qaServerLine(report, sync, openRelease) {
+  const newest = Object.entries(report.newest_qa || {});
+  if (!newest.length) return null;
+  const current = qaCurrentReleases(report);
+  return h("span", { class: "rel-qa-line" },
+    newest.map(([repo, ref]) => {
+      const r = current.get(repo);
+      const s = sync.get(repo);
+      const off = s ? s.behindQa.length + s.notListed.length : 0;
+      const tone = s ? (off ? " bad" : " ok") : "";
+      return h("span", {
+        class: `rel-qa-seg${tone}`,
+        title: `${repo}: ${ref.tag} of ${dayMonth(ref.published_at)} is on the QA server. In release: your tickets it lists. On QA or later in Jira: those whose card is On QA or past it (Ready for Release, Done), plus On QA cards the release does not list. A card still before On QA differs.`
+          + (s ? (off ? ` ${plural(off, "ticket")} differ${off === 1 ? "s" : ""}, listed under this bar.` : " They are the same tickets.") : " The Jira board could not be read."),
+      },
+        h("span", { class: "rel-qa-repo" }, repo),
+        r ? h("button", { type: "button", class: "rel-qa-tag", title: `Open the note of ${ref.tag}`, onclick: () => openRelease(releaseKey(r)) }, ref.tag)
+          : h("code", { class: "rel-qa-tag" }, ref.tag),
+        h("span", { class: "rel-qa-count" }, h("strong", {}, s ? s.inRelease : (r ? r.mine.length : 0)), " in release"),
+        s ? h("span", { class: "rel-qa-count" }, h("strong", {}, s.pastQa), " On QA or later in Jira") : null,
+        s ? h("span", { class: "rel-qa-verdict" }, off ? `✗ ${off} differ${off === 1 ? "s" : ""}` : "✓ match") : null);
+    }));
+}
+
+function qaServerProblems(report, sync) {
+  const rows = new Map([...(report.tickets || []), ...(report.ignored || [])].map((t) => [String(t.issue), t]));
+  const current = qaCurrentReleases(report);
+  const titleOf = (issue, r) => (rows.get(issue) || {}).title || ((r && r.blocks.find((b) => String(b.issue) === issue)) || {}).title || "";
+  // Each line in the ticket view's style, label and pill: Timeline (its live stage), Jira (with the pencil) and PR.
+  // An On QA card that the QA release does not list says so; one the release lists needs no words.
+  const line = (repo, issue, r, why) => h("li", {},
+    h("span", { class: "rel-qa-repo" }, repo),
+    h("a", { class: "issue", href: `#/task/${issue}` }, `#${issue}`),
+    h("span", { class: "rel-qa-title", title: titleOf(issue, r) }, titleOf(issue, r)),
+    why ? h("span", { class: "rel-qa-why" }, why) : null,
+    h("span", { class: "cov-status", title: "Where the task is in Timeline" }, h("span", { class: "note" }, "Timeline"),
+      stagePill((rows.get(issue) || {}).timeline || cache.statuses.get(issue) || null)),
+    jiraChip(issue),  // its chip shows "✓ PR" when the card is marked PR created
+    qaPrChip(repo, issue));
+  const lines = [...sync].flatMap(([repo, s]) => {
+    const r = current.get(repo);
+    return [
+      ...s.behindQa.map((i) => line(repo, i, r, null)),
+      ...s.notListed.map((i) => line(repo, i, r, `not in ${s.release.tag}`)),
+    ];
+  });
+  return lines.length ? h("ul", { class: "rel-qa-problems", "aria-label": "Tickets where the QA server and Jira differ" }, lines) : null;
+}
+
+// The ticket's PR into qa-release in that repository: from the PR guard's report (merged and open PRs of your
+// planner, watchlist, workflow and Jira board tickets), with the live open-PR list for one made since.
+function qaPrChip(repo, issue) {
+  const live = openPrs.loaded && openPrs.map.get(openPrKey(repo, issue, "qa-release"));
+  const known = cache.guard && cache.guard.prs && cache.guard.prs[issue] && cache.guard.prs[issue][repo];
+  const pr = (known && known.prs["qa-release"]) || (live ? { number: live.number, url: live.url, state: "open" } : null);
+  const checked = cache.guard && cache.guard.at ? ` Checked ${ago(cache.guard.at)}.` : "";
+  const chip = (tone, text, title, url) => h("span", { class: "cov-status rel-qa-prs", title: title + checked },
+    h("span", { class: "note" }, "PR"),
+    url ? h("a", { class: `rel-qa-pr ${tone}`, href: url, target: "_blank", rel: "noopener noreferrer" }, text) : h("span", { class: `rel-qa-pr ${tone}` }, text));
+  if (pr) {
+    return pr.state === "merged"
+      ? chip("ok", `#${pr.number} merged`, `PR #${pr.number} into qa-release is merged in ${repo}.`, pr.url)
+      : chip("warn", `#${pr.number} open`, `PR #${pr.number} into qa-release is open in ${repo}, not merged yet.`, pr.url);
+  }
+  if (!known) return chip("", "not checked", "This ticket was not in the last PR check. It covers your planner, watchlist, workflow and Jira board tickets, and runs when the report is over 30 minutes old.");
+  return chip("bad", known.branch === false ? "none, no branch" : "none",
+    `No open or merged PR into qa-release in ${repo} (the 200 newest merged ones are read).${known.branch === false ? ` No branch with ${issue} in its name on GitHub either.` : ""}`);
+}
+
+const qaCurrentReleases = (report) => new Map((report.releases || []).filter((r) => r.kind === "qa" && r.current).map((r) => [r.repo, r]));
 
 // A mismatch outranks the notes' own state; "long on QA" alone does not.
 function noteBadge(t) {
@@ -3562,6 +4009,22 @@ function qaChips(qa, openRelease) {
     i = j;
   }
   return out;
+}
+
+// The drafts that name a ticket, as chips that open their note. They are on no server, so the notes state leaves them out.
+function releaseDrafts(t, openRelease) {
+  const drafts = t.drafts || [];
+  if (!drafts.length) return null;
+  return h("div", { class: "rel-drafts" },
+    h("span", { class: "note" }, `In ${drafts.length === 1 ? "a draft release" : "draft releases"}, not published yet:`),
+    drafts.map((ref) => {
+      const chip = h("button", { type: "button", class: `rel-chip ${ref.kind} draft`,
+        title: `Draft ${KIND_LABEL[ref.kind].toLowerCase()} release ${ref.tag} of ${ref.repo}${ref.planned_for ? `, for ${planDate(ref.planned_for)}` : ""}. Not published, so not on any server yet. Click to read the note.` },
+      h("strong", {}, releaseDay(ref)), kindPill(ref.kind), draftPill(), h("small", {}, `${ref.repo} ${ref.tag}`));
+      chip.title += ` ${draftWhy(ref)}`;
+      chip.addEventListener("click", () => openRelease(releaseKey(ref)));
+      return chip;
+    }));
 }
 
 // One repository of a ticket: its QA releases (amber) and production releases (green) in two sections, oldest first.
@@ -3622,12 +4085,13 @@ function moreButton(label, items) {
 }
 
 // A ticket on the ignore list says so, with why and since when, and can be brought back from here.
-function releaseIgnoreBar(t, actions) {
+// Shared by Releases and Coverage (each page has its own list); `absent` says why the last check has no row for it.
+function ignoreBar(t, actions, absent = "Not among the tickets the last check compared: no longer subscribed, or closed in Timeline.") {
   const ig = t.ignored;
   if (!ig) return null;
   return h("div", { class: "rel-ignored-bar" },
     h("p", {}, h("strong", {}, "Ignored"), ` since ${dayMonth(ig.ignored_at)}`, ig.note ? [": ", h("q", {}, ig.note)] : null,
-      t.absent ? h("span", { class: "note" }, " Not among the tickets the last check compared: no longer subscribed, or closed in Timeline.") : null),
+      t.absent ? h("span", { class: "note" }, ` ${absent}`) : null),
     actions.unignore ? h("button", { type: "button", class: "btn ghost small", onclick: () => actions.unignore(t) }, "Stop ignoring") : null);
 }
 
@@ -3643,31 +4107,41 @@ function releaseTicket(t, openRelease, actions = {}) {
         "Not a real mismatch: take it off Mismatches and My tickets. It is kept under Ignored.", () => actions.ignore(t)]]) : null,
       h("span", { class: "cov-statuses" },
         h("span", { class: "cov-status", title: "What the release notes say (the most pressing of its repositories)" }, h("span", { class: "note" }, "Notes"), notePill(t.state)),
-        noteAttention(t) ? h("span", { class: `rel-vs ${worstFlag(t)}`, title: "The release notes and Timeline disagree" }, "≠") : null,
-        h("span", { class: "cov-status", title: "Where the task is in Timeline" }, h("span", { class: "note" }, "Timeline"), stagePill(t.timeline))),
+        noteVs(t),
+        h("span", { class: "cov-status", title: "Where the task is in Timeline" }, h("span", { class: "note" }, "Timeline"), stagePill(t.timeline)),
+        planChip(t.plan),
+        jiraChip(t.issue)),
       t.unread && t.unread.length ? h("span", { class: "note", title: "These repositories could not be read from GitHub." }, `not read: ${t.unread.join(", ")}`) : null),
-    releaseIgnoreBar(t, actions),
+    ignoreBar(t, actions),
+    planNote(t),
+    planBlock(t),
     noteFlags(t.flags),
+    releaseDrafts(t, openRelease),
     repos.length ? repos.map(([name, row]) => releaseTicketRepo(name, row, openRelease))
-      : h("p", { class: "note rel-none" }, "No release note of the period lists this ticket, in either repository."));
+      : h("p", { class: "note rel-none" }, "No published release note of the period lists this ticket, in either repository."));
 }
 
-// One ticket entry of a note. Your subscribed tickets carry their Timeline stage and what the notes say;
-// others only show a stage once you asked for it (one Timeline request per ticket).
+// One ticket entry of a note. Your subscribed tickets carry what the notes say, their Timeline stage and Jira status,
+// in the ticket view's order; others only show a stage once you asked for it (one Timeline request per ticket),
+// and a Jira status when on the board.
 function releaseEntry(b, t, openTicket) {
   const ignored = !t && releasesView.ignored.get(String(b.issue));
   const status = t ? t.timeline : (ignored && ignored.timeline) || cache.statuses.get(b.issue);
+  const onBoard = t || ignored || jiraStatuses.has(String(b.issue));
   return h("div", { class: `rel-entry${t ? " mine" : ""}${noteAttention(t) ? " flagged" : ""}` },
     h("div", { class: "rel-entry-head" },
       h("a", { class: "issue", href: `#/task/${b.issue}` }, `#${b.issue}`),
       openInTimeline(b.issue, releaseTicketUrl(b.issue, t)),
       h("span", { class: "rel-entry-title" }, b.title),
       h("span", { class: "rel-entry-status" },
-        t ? h("button", { type: "button", class: "rel-yours", title: "You are subscribed to this ticket: show where the release notes put it", onclick: () => openTicket(b.issue) }, "Yours") : null,
+        t ? h("button", { type: "button", class: "cov-status rel-notes-open", title: "What the release notes say (the most pressing of its repositories). Click to see where they put it, release by release.", onclick: () => openTicket(b.issue) },
+          h("span", { class: "note" }, "Notes"), notePill(t.state)) : null,
+        noteVs(t),
         ignored ? h("button", { type: "button", class: "rel-yours ignored", title: "On your ignore list: not compared on this page. Click to see it.", onclick: () => openTicket(b.issue) }, "Ignored") : null,
         status && !status.error ? stageChip(status) : null,
-        t ? noteBadge(t) : null)),
-    noteAttention(t) ? noteFlags(t.flags.filter((f) => f.level !== "info")) : null,
+        t ? planTag(t.plan) : null,
+        onBoard ? jiraChip(b.issue) : null)),
+    t ? noteFlags(t.flags.filter((f) => f.level !== "info")) : null,
     b.text ? markdown(b.text, { github: true }) : null);
 }
 
@@ -3680,20 +4154,30 @@ function releaseDetail(r, byIssue, openTicket, redraw) {
     load.textContent = "Asking Timeline…";
     try { await loadStatuses(unknown); redraw(); } catch (error) { load.disabled = false; load.textContent = error.message; }
   });
-  return h("section", { class: "card cov-card rel-card" },
+  return h("section", { class: `card cov-card rel-card${r.draft ? " draft" : ""}` },
     h("div", { class: "cov-head" },
-      h("span", { class: "rel-date" }, dayMonth(r.published_at)),
+      h("span", { class: "rel-date" }, releaseDay(r)),
       h("span", { class: `badge rel-kind ${r.kind}` }, r.kind === "qa" ? "QA release" : "Production release"),
+      r.draft ? draftPill() : null,
       r.current ? h("span", { class: "badge ok", title: r.kind === "qa" ? "The newest QA release of this repository: what is on the QA server" : "The newest production release of this repository" },
         r.kind === "qa" ? "Current QA" : "Latest production") : null,
       h("span", { class: "rel-repo-name" }, r.repo),
       r.url ? h("a", { class: "rel-gh", href: r.url, target: "_blank", rel: "noopener noreferrer" }, "Open on GitHub ↗") : null),
-    h("p", { class: "note rel-sub" }, h("code", { class: "rel-tag" }, r.tag), " · ", r.name, " · ", niceTime(r.published_at), r.target ? [" · from ", h("code", {}, r.target)] : null),
+    h("p", { class: "note rel-sub" }, h("code", { class: "rel-tag" }, r.tag), " · ", r.name, " · ",
+      r.draft ? `created ${niceTime(r.created_at)}, not published` : niceTime(r.published_at), r.target ? [" · from ", h("code", {}, r.target)] : null),
+    r.draft ? h("p", { class: "rel-draft-note" }, h("strong", {}, r.upcoming ? "Draft, being prepared. " : "Older draft. "),
+      "Not published yet", r.planned_for ? `; its name says ${planLongDate(r.planned_for)}` : null, ". ",
+      "The notes state of a ticket (On QA, Released, Dropped) counts published releases only. ",
+      r.upcoming ? (r.kind === "prod"
+        ? "The team deploys first and publishes the note after, so a ticket this draft lists is not flagged for being Live while only on QA, or for a passed release date."
+        : "The team deploys first and publishes the note after, so a ticket this draft lists is not flagged for being In QA while missing from the newest QA release.")
+        : "A newer draft of this kind exists, or a published release has its tag, so this one explains no check.") : null,
     h("div", { class: "rel-sum" },
       h("span", { class: "cov-info-chip" }, h("strong", {}, r.tickets.length), ` ticket${r.tickets.length === 1 ? "" : "s"}`),
       h("span", { class: "cov-info-chip" }, h("strong", {}, r.mine.length), " yours"),
       flagged.length ? h("span", { class: "cov-info-chip bad" }, h("strong", {}, flagged.length), " with a mismatch") : null,
       load),
+    plannedForRelease(r, byIssue),
     h("div", { class: "rel-note" }, r.blocks.length ? releaseNoteBlocks(r, byIssue, openTicket) : h("p", { class: "note" }, "This release has no note.")));
 }
 
@@ -3720,8 +4204,9 @@ function releaseMismatchRow(t, selected, pick) {
   const says = h("span", { class: "rel-mm-says" },
     h("span", { class: "rel-side", title: "What the release notes say, per repository" }, h("span", { class: "note" }, "Notes"),
       repos.length ? repos.map(([name, r]) => h("span", { class: "rel-side-repo" }, h("span", { class: "rel-side-name" }, name), notePill(r.state))) : notePill("none")),
-    h("span", { class: `rel-vs ${level}`, title: level === "info" ? "Agree, but long on QA" : "The release notes and Timeline disagree" }, level === "info" ? "·" : "≠"),
-    h("span", { class: "rel-side", title: "Where the task is in Timeline" }, h("span", { class: "note" }, "Timeline"), stagePill(t.timeline)));
+    noteVs(t, true),
+    h("span", { class: "rel-side", title: "Where the task is in Timeline" }, h("span", { class: "note" }, "Timeline"), stagePill(t.timeline)),
+    planTag(t.plan), draftTag(t));
   const row = h("div", { class: `cov-li rel-mm-li${selected ? " sel" : ""}`, role: "option", tabindex: selected ? "0" : "-1", "aria-selected": String(selected), "data-key": t.issue },
     h("span", { class: `cov-dot m-${level}` }),
     h("span", { class: "cov-li-num rel-num" }, `#${t.issue}`, openInTimeline(t.issue, releaseTicketUrl(t.issue, t))),
@@ -3736,13 +4221,153 @@ function releaseMismatchRow(t, selected, pick) {
   return row;
 }
 
+// ---- a decided release date (Timeline's Roadmap) on the Mismatches tab ----------------------------------------
+// Its own list at the top of Mismatches, not a mismatch: far off it is only listed (the date is often set a release or
+// two ahead, and the PR is made a day or two before the release, not a week ahead). From RELEASE_SOON_DAYS (3) days
+// before the date, or once it passed, a missing PR into the production branch (or the server's checks) makes it a Check.
+const RELEASE_PROD_BASE = { "duell-admin": "master", "duell-pos": "prod-release" };
+const planKey = (t) => `plan:${t.issue}`;
+
+// The repositories the ticket's work is in: where the notes list it, else where the last PR check found a branch or PR.
+function workRepos(t) {
+  const notes = Object.keys(t.repos || {});
+  if (notes.length) return notes;
+  const known = (cache.guard && cache.guard.prs && cache.guard.prs[String(t.issue)]) || {};
+  return Object.entries(known).filter(([, r]) => r.branch || Object.values(r.prs || {}).some(Boolean)).map(([repo]) => repo);
+}
+
+// The ticket's PR into the production branch of `repo`, from the last PR check and GitHub's open PRs read live:
+// {repo, base, pr} (pr null = none), or with `unknown` when the PR check did not look at this ticket.
+function prodPr(repo, issue) {
+  const base = RELEASE_PROD_BASE[repo];
+  const live = openPrs.loaded && openPrs.map.get(openPrKey(repo, issue, base));
+  const known = cache.guard && cache.guard.prs && cache.guard.prs[issue] && cache.guard.prs[issue][repo];
+  const pr = (known && known.prs[base]) || (live ? { number: live.number, url: live.url, state: "open" } : null);
+  return { repo, base, pr, branch: known ? known.branch : null, unknown: !known && !pr };
+}
+
+// What makes a ticket with a decided release date a Check: the server's (the date passed, or it is near and Timeline is
+// not QA approved) and, near or passed, no PR into the production branch. Nothing while the date is further off.
+function planChecks(t) {
+  const plan = t && t.plan;
+  if (!plan || PLAN_DONE.includes(plan.state)) return [];
+  const out = (plan.flags || []).map((f) => f.text);
+  if (plan.soon || plan.state === "late") {
+    const when = `${planDate(plan.date)} (${planWhen(planDays(plan))})`;
+    for (const p of workRepos(t).map((repo) => prodPr(repo, String(t.issue)))) {
+      if (!p.unknown && !p.pr) out.push(`Release on ${when}, but there is no PR into ${p.base} in ${p.repo} yet${p.branch === false ? `, and no branch with ${t.issue} in its name on GitHub` : ""}.`);
+    }
+  }
+  return out;
+}
+
+// The ticket view's part for a decided release date: its checks, then the PR into the production branch per repository.
+function planBlock(t) {
+  const plan = t && t.plan;
+  if (!plan || PLAN_DONE.includes(plan.state)) return null;
+  const checks = planChecks(t);
+  const near = plan.soon || plan.state === "late";
+  const prs = workRepos(t).map((repo) => {
+    const p = prodPr(repo, String(t.issue));
+    const what = `PR into ${p.base} (${p.repo})`;
+    if (p.pr) {
+      const text = `#${p.pr.number} ${p.pr.state === "merged" ? "merged" : "open"}`;
+      return h("li", { class: "plan-pr ok" }, h("span", { class: "note" }, `${what}:`), " ",
+        p.pr.url ? h("a", { href: p.pr.url, target: "_blank", rel: "noopener noreferrer" }, text) : text);
+    }
+    if (p.unknown) return h("li", { class: "plan-pr" }, h("span", { class: "note" }, `${what}:`), " not in the last PR check (it covers your planner, watchlist, workflow and Jira board tickets).");
+    return near ? null  // already a Check line above
+      : h("li", { class: "plan-pr" }, h("span", { class: "note" }, `${what}:`), " none yet. Nothing to do now: create it a day or two before the release.");
+  }).filter(Boolean);
+  if (!checks.length && !prs.length) return null;
+  return h("ul", { class: "cov-flags plan-checks" },
+    checks.map((text) => h("li", { class: "cov-flag warn" }, h("span", { class: "badge soon" }, "Check"), " ", text)),
+    prs);
+}
+
+// A row of the Release date decided list: the ticket, what the notes and Timeline say, and its release date.
+// Check on the right only when planChecks has something.
+function releasePlanRow(t, selected, pick) {
+  const repos = Object.entries(t.repos || {});
+  const checks = planChecks(t);
+  const row = h("div", { class: `cov-li rel-mm-li${selected ? " sel" : ""}`, role: "option", tabindex: selected ? "0" : "-1", "aria-selected": String(selected), "data-key": planKey(t) },
+    h("span", { class: `cov-dot plan-dot${checks.length ? " warn" : ""}` }),
+    h("span", { class: "cov-li-num rel-num" }, `#${t.issue}`, openInTimeline(t.issue, releaseTicketUrl(t.issue, t))),
+    h("span", { class: "cov-li-main" },
+      h("span", { class: "cov-li-title", title: t.title }, t.title),
+      h("span", { class: "rel-mm-says" },
+        h("span", { class: "rel-side", title: "What the release notes say, per repository" }, h("span", { class: "note" }, "Notes"),
+          repos.length ? repos.map(([name, r]) => h("span", { class: "rel-side-repo" }, h("span", { class: "rel-side-name" }, name), notePill(r.state))) : notePill("none")),
+        h("span", { class: "rel-side", title: "Where the task is in Timeline" }, h("span", { class: "note" }, "Timeline"), stagePill(t.timeline)),
+        h("span", { class: "rel-side", title: planHint(t.plan) }, h("span", { class: "note" }, "Release"),
+          h("span", { class: `plan-when${checks.length ? " warn" : ""}` }, `${planDate(t.plan.date, { weekday: "short", day: "numeric", month: "short" })} · ${planWhen(planDays(t.plan))}`)),
+        draftTag(t))),
+    checks.length ? h("span", { class: "badge soon", title: checks.join(" ") }, "Check") : h("span"));
+  row.addEventListener("click", () => pick(planKey(t), false));
+  row.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") { event.preventDefault(); pick(planKey(t), false); }
+  });
+  return row;
+}
+
+// The top bar's Next release segment: the next decided release date, its tickets and how many are QA approved, and
+// how many tickets with a decided date are a Check. A click opens the Release date decided list on Mismatches.
+function roadmapLine(tickets, openPlans) {
+  const { next, late } = nextPlanned(tickets);
+  const open = tickets.filter((t) => t.plan && !PLAN_DONE.includes(t.plan.state));
+  if (!open.length) return null;
+  const checks = open.filter((t) => planChecks(t).length).length;
+  return h("button", {
+    type: "button", class: `rel-qa-seg rel-plan-seg${checks ? " warn" : ""}`, onclick: openPlans,
+    title: (next ? `Next release date on Timeline's Roadmap: ${planLongDate(next.date)} (${planWhen(planDays(next))}), ${plural(next.tickets.length, "ticket")} of yours, ${next.ready} QA approved.` : "")
+      + (late.length ? ` ${plural(late.length, "ticket")} passed ${late.length === 1 ? "its" : "their"} release date without a production release.` : "")
+      + (checks ? ` ${plural(checks, "ticket")} to check (near or passed, and something missing).` : "") + " Click to see them on Mismatches.",
+  },
+    h("span", { class: "rel-qa-repo" }, "Next release"),
+    next ? [
+      h("strong", {}, planDate(next.date, { weekday: "short", day: "numeric", month: "short" })),
+      h("span", { class: "rel-qa-count" }, planWhen(planDays(next))),
+      h("span", { class: "rel-qa-count" }, h("strong", {}, next.tickets.length), next.tickets.length === 1 ? " ticket" : " tickets"),
+    ] : h("span", { class: "rel-qa-count" }, "date passed"),
+    h("span", { class: "rel-qa-verdict" }, checks ? `${checks} to check` : next ? `${next.ready}/${next.tickets.length} ready` : ""));
+}
+
+// On a production release's note: your tickets whose release date on the Roadmap is the day it was published,
+// and whether the note lists them. A ticket whose notes are only in the other repository is left out: its work is there.
+// A draft goes by the day in its name: are the tickets planned for that release in it yet?
+function plannedForRelease(r, byIssue) {
+  if (r.kind !== "prod") return null;
+  let day = r.draft ? r.planned_for : null;
+  if (!r.draft) {
+    const d = new Date(r.published_at);
+    if (Number.isNaN(d.getTime())) return null;
+    day = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  }
+  if (!day) return null;
+  const planned = [...byIssue.values()].filter((t) => t.plan && t.plan.date === day
+    && (!Object.keys(t.repos || {}).length || Object.hasOwn(t.repos, r.repo)));
+  if (!planned.length) return null;
+  const listed = new Set(r.tickets.map(String));
+  const missing = planned.filter((t) => !listed.has(String(t.issue))).length;
+  return h("div", { class: `rel-planned${missing ? " bad" : " ok"}` },
+    h("p", {}, h("strong", {}, "Planned for this day on Timeline's Roadmap"), " ",
+      missing ? `${missing} of ${planned.length} not in this note.` : `all ${planned.length} in this note.`),
+    h("ul", {}, planned.map((t) => {
+      const ok = listed.has(String(t.issue));
+      return h("li", { class: ok ? "ok" : "bad" }, h("span", { class: "rel-planned-mark", "aria-hidden": "true" }, ok ? "✓" : "✗"),
+        h("a", { class: "issue", href: `#/task/${t.issue}` }, `#${t.issue}`), " ", t.title, " ",
+        h("span", { class: "note" }, ok ? "in this note" : "not in this note"));
+    })));
+}
+
 function releaseRow(r, byIssue, selected, pick) {
   const flagged = r.mine.some((i) => noteAttention(byIssue.get(i)));
   const row = h("div", { class: `cov-li rel-li${selected ? " sel" : ""}`, role: "option", tabindex: selected ? "0" : "-1", "aria-selected": String(selected), "data-key": releaseKey(r) },
-    h("span", { class: `cov-dot k-${r.kind}`, title: `${KIND_LABEL[r.kind]} release` }),
+    h("span", { class: `cov-dot k-${r.kind}${r.draft ? " draft" : ""}`, title: `${r.draft ? "Draft " : ""}${KIND_LABEL[r.kind]} release` }),
     h("span", { class: "rel-li-main" },
-      h("span", { class: "rel-li-date" }, dayMonth(r.published_at),
+      h("span", { class: "rel-li-date" }, releaseDay(r),
         kindPill(r.kind),
+        r.draft ? draftPill() : null,
         r.current ? h("span", { class: "rel-current" }, r.kind === "qa" ? "current" : "latest") : null),
       h("span", { class: "rel-li-sub" }, h("span", { class: "rel-li-tag" }, r.tag), h("span", { class: "rel-li-repo" }, r.repo))),
     h("span", { class: "rel-li-counts" },
@@ -3761,7 +4386,7 @@ function releaseTicketRow(t, selected, pick) {
     h("span", { class: "cov-li-num rel-num" }, `#${t.issue}`, openInTimeline(t.issue, releaseTicketUrl(t.issue, t))),
     h("span", { class: "cov-li-main" },
       h("span", { class: "cov-li-title", title: t.title }, t.title),
-      rail(t.timeline && t.timeline.stages ? { stages: t.timeline.stages } : null)),
+      h("span", { class: "cov-li-line" }, rail(t.timeline && t.timeline.stages ? { stages: t.timeline.stages } : null), planTag(t.plan), draftTag(t))),
     noteBadge(t));
   row.addEventListener("click", () => pick(String(t.issue), false));
   row.addEventListener("keydown", (event) => {
@@ -3794,23 +4419,21 @@ function segmented(options, current, onPick, label) {
 }
 
 function renderReleases(report, results) {
+  const v = releasesView;
+  if (report.timeline_error) {
+    if (v.info) put(v.info);
+    if (v.qa) put(v.qa);
+    put(results, timelineErrorState(report.timeline_error, v.retry, "Release notes"));
+    return;
+  }
   const tickets = report.tickets || [];
   const releases = report.releases || [];
   const byIssue = new Map(tickets.map((t) => [String(t.issue), t]));
   const ignored = report.ignored || [];
-  const v = releasesView;
   v.ignored = new Map(ignored.map((t) => [String(t.issue), t]));
   v.ticketUrl = typeof report.ticket_url === "string" && report.ticket_url.startsWith("https://timeline.panteon.no/") ? report.ticket_url : null;
-  if (v.info) {
-    put(v.info, [
-      ["Release notes since", niceDate(report.since, false), `Every GitHub release of duell-admin and duell-pos of the last ${report.days} days`],
-      report.subscribed_only ? ["Compared:", "your subscribed tickets", "Only tickets you are subscribed to in Timeline are compared with the notes"] : null,
-      ...Object.entries(report.newest_qa || {}).map(([repo, r]) => [`On QA in ${repo}:`, r.tag, `The newest QA release of ${repo}, ${dayMonth(r.published_at)}: a ticket it lists is on the QA server`]),
-    ].filter(Boolean).map(([a, b, hint]) => h("span", { class: "cov-info-chip", title: hint || "" }, a, " ", h("strong", {}, b))));
-  }
   const head = [
     ...Object.entries(report.errors || {}).map(([repo, message]) => h("p", { class: "error", role: "alert" }, `The releases of ${repo} could not be read: ${message}`)),
-    report.timeline_error ? h("p", { class: "error", role: "alert" }, `Timeline could not be read, so stages and most mismatch checks are missing: ${report.timeline_error}`) : null,
   ];
   const list = h("div", { class: "cov-list", role: "listbox", "aria-label": "Releases and tickets" });
   const detail = h("div", { class: "cov-detail" });
@@ -3818,6 +4441,7 @@ function renderReleases(report, results) {
   const controls = h("div", { class: "rel-controls" });
   const flaggedTickets = tickets.filter((t) => (t.flags || []).length);
   const mismatchCount = tickets.filter(noteAttention).length;
+  const planOpen = tickets.filter((t) => t.plan && !PLAN_DONE.includes(t.plan.state));
   const search = h("input", { type: "search", class: "cov-search", "aria-label": "Search" });
   search.value = v.query;
 
@@ -3840,19 +4464,43 @@ function renderReleases(report, results) {
     detail.scrollTop = 0;
   };
 
+  // The top bar's QA server line and, under the bar, the tickets that differ from Jira.
+  // Redrawn when a Jira status changes on this page (the jira-status event), so both follow the pencil.
+  const openPlans = () => {
+    const first = planList()[0];
+    Object.assign(v, { mode: "mismatches", query: "", flagged: first ? planKey(first) : v.flagged });
+    v.collapsed.plans = false;
+    search.value = "";
+    saveReleasesView();
+    draw(false);
+    detail.scrollTop = 0;
+  };
+  v.drawInfo = () => {
+    const sync = qaJiraSync(report);
+    if (v.info) put(v.info, h("span", { class: "rel-qa-line" }, qaServerLine(report, sync, openRelease), roadmapLine(tickets, openPlans)));
+    if (v.qa) put(v.qa, qaServerProblems(report, sync));
+  };
+  v.drawInfo();
+
   function releaseGroups() {
     const q = v.query.trim().toLowerCase().replace(/^#/, "");
     const shown = releases.filter((r) => (!v.repo || r.repo === v.repo) && (!v.kind || r.kind === v.kind) && (!v.mine || r.mine.length)
       && (!q || r.tag.toLowerCase().includes(q) || String(r.name).toLowerCase().includes(q) || r.tickets.includes(q)
         || r.blocks.some((b) => b.issue && String(b.title).toLowerCase().includes(q))));
     const groups = new Map();
-    for (const r of shown) {
+    for (const r of shown) {  // drafts come first in the report, so their group leads
       const d = new Date(r.published_at);
-      const month = Number.isNaN(d.getTime()) ? "" : d.toLocaleDateString("en-GB", { month: "long", year: "numeric" });
+      const month = r.draft ? "Drafts, not published" : Number.isNaN(d.getTime()) ? "" : d.toLocaleDateString("en-GB", { month: "long", year: "numeric" });
       if (!groups.has(month)) groups.set(month, []);
       groups.get(month).push(r);
     }
     return [...groups];
+  }
+  // The Release date decided list: tickets with a release date on the Roadmap that are not out yet, soonest first.
+  function planList() {
+    const q = v.query.trim().toLowerCase().replace(/^#/, "");
+    return planOpen.filter((t) => !q || String(t.issue).includes(q) || String(t.title || "").toLowerCase().includes(q))
+      .sort((a, b) => a.plan.date.localeCompare(b.plan.date) || Number(a.issue) - Number(b.issue));
   }
   function mismatchGroups() {
     const q = v.query.trim().toLowerCase().replace(/^#/, "");
@@ -3923,16 +4571,25 @@ function renderReleases(report, results) {
     search.placeholder = v.mode === "releases" ? "Search tag, ticket number or title" : "Search ticket or title";
     let current = null;
     if (v.mode === "mismatches") {
+      const plans = planList();
       const groups = mismatchGroups();
-      const flat = groups.flatMap(([, , , items]) => items);
-      if (!flat.some((t) => String(t.issue) === v.flagged)) v.flagged = flat.length ? String(flat[0].issue) : "";
-      put(list, groups.length ? groups.flatMap(([level, label, hint, items]) => [
-        h("div", { class: `cov-gh${level === "missing" ? " attn" : ""}`, title: hint }, h("span", { class: `cov-dot m-${level}` }), label, h("span", { class: "count" }, items.length)),
-        ...items.map((t) => releaseMismatchRow(t, String(t.issue) === v.flagged, pick)),
-      ]) : flaggedTickets.length ? h("p", { class: "cov-empty" }, "No ticket matches.")
-        : h("p", { class: "rel-agree" }, "✓ The release notes agree with Timeline for every ticket you are subscribed to",
-          ignored.length ? ` (${plural(ignored.length, "ignored ticket")} not compared).` : "."));
-      current = byIssue.get(v.flagged);
+      const keys = [...(folded("plans") ? [] : plans.map(planKey)), ...groups.flatMap(([, , , items]) => items.map((t) => String(t.issue)))];
+      if (!keys.includes(v.flagged)) v.flagged = keys[0] || "";
+      const toCheck = plans.filter((t) => planChecks(t).length).length;
+      const planHead = h("button", { type: "button", class: "cov-gh", "aria-expanded": String(!folded("plans")),
+        title: "Tickets with a release date on Timeline's Roadmap that are not on production yet, soonest first. A list, not a mismatch: a row only says Check when the date is 3 days away or less (or passed) and the PR into the production branch is missing, or Timeline is not QA approved yet." },
+      h("span", { class: "cov-dot plan-dot" }), "Release date decided", h("span", { class: "count" }, plans.length),
+      toCheck ? h("span", { class: "rel-plan-ready warn" }, `${toCheck} to check`) : null, h("span", { class: "cov-fold" }, folded("plans") ? "▸" : "▾"));
+      planHead.addEventListener("click", () => { if (!v.query.trim()) { v.collapsed.plans = !folded("plans"); draw(false); } });
+      put(list,
+        plans.length ? [planHead, ...(folded("plans") ? [] : plans.map((t) => releasePlanRow(t, planKey(t) === v.flagged, pick)))] : null,
+        groups.length ? groups.flatMap(([level, label, hint, items]) => [
+          h("div", { class: `cov-gh${level === "missing" ? " attn" : ""}`, title: hint }, h("span", { class: `cov-dot m-${level}` }), label, h("span", { class: "count" }, items.length)),
+          ...items.map((t) => releaseMismatchRow(t, String(t.issue) === v.flagged, pick)),
+        ]) : !flaggedTickets.length ? h("p", { class: "rel-agree" }, "✓ The release notes agree with Timeline for every ticket you are subscribed to",
+          ignored.length ? ` (${plural(ignored.length, "ignored ticket")} not compared).` : ".")
+          : plans.length ? null : h("p", { class: "cov-empty" }, "No ticket matches."));
+      current = byIssue.get(v.flagged.replace(/^plan:/, ""));
       put(detail, current ? releaseTicket(current, openRelease, actions) : null);
     } else if (v.mode === "releases") {
       const groups = releaseGroups();
@@ -3988,6 +4645,13 @@ function renderReleases(report, results) {
   search.addEventListener("input", () => { v.query = search.value; draw(false); });
 
   draw(false);
+  // The PR check and GitHub's open PRs arrive after the report: the Release date decided rows and checks follow them.
+  v.redrawPlans = () => {
+    if (v.mode !== "mismatches" || !planOpen.length || !list.isConnected) return;
+    const top = detail.scrollTop;
+    draw(false);
+    detail.scrollTop = top;
+  };
   const layout = h("div", { class: "cov-layout rel-layout" }, h("div", { class: "cov-side" }, controls, search, list), detail);
   put(results, head, tabs, layout);
   // As on Coverage, the page itself does not scroll: the two boxes fill what is left of the window.
@@ -4002,21 +4666,29 @@ function renderReleases(report, results) {
 }
 
 async function checkReleases(results, stamp, button, force) {
+  releasesView.retry = () => checkReleases(results, stamp, button, true);
   button.disabled = true;
   let progress = null;
+  let hadReport = false;
   try {
     let { report, step, log } = await api("/api/releases");
-    if (report) {
+    const valid = Boolean(report && !report.timeline_error);
+    if (valid) {
+      hadReport = true;
       renderReleases(report, results);
       setStamp(stamp, report.generated_at, utc);
     }
-    const stale = !report || Date.now() - new Date(utc(report.generated_at)).getTime() > RELEASES_STALE_MS;
+    const stale = !valid || Date.now() - new Date(utc(report.generated_at)).getTime() > RELEASES_STALE_MS;
     if (force || stale) {
       stamp.textContent = "";
       // As on Coverage, a rebuild the page starts by itself shows its steps like Check again does.
       progress = coverageProgress("Reading the release notes", "Reading every GitHub release of both repositories and asking Timeline where the tickets you are subscribed to are. Nothing is changed; closing this window does not stop it.");
       if (step) progress.update(log);
-      if (!report) put(results, loader("Reading the GitHub releases of both repositories…"));
+      if (!valid) {
+        if (releasesView.info) put(releasesView.info);
+        if (releasesView.qa) put(releasesView.qa);
+        put(results, loader("Reading the GitHub releases of both repositories…"));
+      }
       const poll = setInterval(async () => {
         try {
           const { log } = await api("/api/releases");
@@ -4028,31 +4700,59 @@ async function checkReleases(results, stamp, button, force) {
       } finally {
         clearInterval(poll);
       }
-      renderReleases(report, results);
-      setStamp(stamp, report.generated_at, utc);
-      if (progress) progress.done((await api("/api/releases").catch(() => ({}))).log, report);
+      const latestLog = (await api("/api/releases").catch(() => ({}))).log;
+      if (report && report.timeline_error) {
+        stamp.textContent = "";
+        renderReleases(report, results);
+        if (progress) progress.fail(latestLog, timelineErrorSummary(report.timeline_error).title);
+      } else {
+        renderReleases(report, results);
+        setStamp(stamp, report.generated_at, utc);
+        if (progress) progress.done(latestLog, report);
+      }
     }
   } catch (error) {
     if (progress) progress.fail((await api("/api/releases").catch(() => ({}))).log, error.message);
     stamp.textContent = "";
     for (const old of results.querySelectorAll(".page-loading")) old.remove();
-    results.prepend(h("p", { class: "error", role: "alert" }, error.message));
+    if (!hadReport) {
+      if (releasesView.info) put(releasesView.info);
+      if (releasesView.qa) put(releasesView.qa);
+      put(results, timelineErrorState(error.message, releasesView.retry, "Release notes"));
+    } else {
+      results.prepend(h("p", { class: "error", role: "alert" }, error.message));
+    }
   } finally {
     button.disabled = false;
   }
 }
 
+document.addEventListener("jira-status", (e) => {
+  if (releasesView.qa && releasesView.qa.isConnected && releasesView.drawInfo) releasesView.drawInfo();
+});
+document.addEventListener("pr-guard", () => {
+  if (releasesView.qa && releasesView.qa.isConnected && releasesView.drawInfo) releasesView.drawInfo();
+  if (releasesView.redrawPlans) releasesView.redrawPlans();
+});
+
 async function showReleases(force) {
   const view = currentView();
+  // The Jira board's columns and the column each ticket is in; without the board the Jira control is left out.
+  // The cached PR guard gives the QA line's PR chips (a local read).
+  const [jira] = await Promise.all([api("/api/jira/board").catch(() => null), getGuard()]);
+  useJiraBoard(jira);
   const results = h("div", { id: "releases-results" });
   const stamp = h("span", { class: "stamp" });
   const check = h("button", { type: "button", class: "btn ghost" }, "Check again");
   check.addEventListener("click", () => checkReleases(results, stamp, check, true));
   releasesView.info = h("div", { class: "cov-info" });
+  releasesView.qa = h("div", { class: "rel-qa" });
   put(view, h("div", { class: "cov-page rel-page" },
     h("div", { class: "cov-page-head" }, check, stamp, releasesView.info),
+    releasesView.qa,
     results));
   await checkReleases(results, stamp, check, Boolean(force));
+  if (view.isConnected) trackGuard();  // the live open PRs, and a new PR check when the last one is over 30 minutes old
 }
 
 // ---- where a page's data comes from ---------------------------------------

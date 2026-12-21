@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+import panteon_client as pc
 import release_notes as rn
 from release_check import ReleaseCheckError
 
@@ -67,9 +68,20 @@ class TestParsing:
         assert rn.release_kind({"tag_name": "v1.0.1.6-qa-1", "prerelease": False}) == "qa"
         assert rn.release_kind({"tag_name": "v1.0.4.0-1", "prerelease": False}) == "prod"
         assert rn.release_kind({"tag_name": "v2", "prerelease": True}) == "qa"
-        assert rn.shape_release(_release("v1", "2026-12-01", ["1111"], draft=True), "duell-admin") is None
         shaped = rn.shape_release(_release("v1", "2026-12-01", ["1111", "2222", "1111"], html_url="javascript:alert(1)"), "duell-admin")
         assert shaped["url"] == "" and shaped["tickets"] == ["1111", "2222"] and shaped["kind"] == "prod"
+
+
+    def test_a_draft_is_shaped_with_the_day_in_its_name(self):
+        raw = _release("v2.2.5.4", "2026-12-14", ["6405"], draft=True, published_at=None, id=481531088,
+                       name="Draft Release note 15.12.2026 v2.2.5.4")
+        shaped = rn.shape_release(raw, "duell-pos")
+        assert shaped["draft"] and shaped["published_at"] is None and shaped["created_at"] == "2026-12-14T05:00:00Z"
+        assert shaped["planned_for"] == "2026-12-15" and shaped["id"] == 481531088 and shaped["tickets"] == ["6405"]
+        assert rn.shape_release({**raw, "name": "Draft 31.02.2026"}, "duell-pos")["planned_for"] is None  # no such day
+        assert rn.shape_release({**raw, "created_at": None}, "duell-pos") is None
+        published = rn.shape_release(_release("v1", "2026-12-01", ["1111"], name="Release note 01.12.2026 v1"), "duell-pos")
+        assert not published["draft"] and published["planned_for"] is None
 
 
 # ---- GitHub ---------------------------------------------------------------------------------------------
@@ -144,8 +156,13 @@ class TestTrail:
 NEWEST = {"duell-admin": rn._ref(ADMIN[-1])}
 
 
-def _flags(issue, stage, complete=True):
-    return [(f["key"], f["level"]) for f in rn.note_flags(rn.ticket_row(issue, {"duell-admin": ADMIN}, NOW), stage, NEWEST, complete)]
+def _flags(issue, stage, complete=True, timeline=None):
+    return [(f["key"], f["level"]) for f in rn.note_flags(rn.ticket_row(issue, {"duell-admin": ADMIN}, NOW), stage, NEWEST, complete,
+                                                          timeline=timeline)]
+
+
+def _timeline(stage_status, release_state="before qa", **stages):
+    return {"release_state": release_state, "stage_status": stage_status, "stages": stages}
 
 
 class TestFlags:
@@ -176,7 +193,33 @@ class TestFlags:
         assert _flags("1002", "before qa") == [("on_qa_before_qa", "warn")]
         assert _flags("1002", "live") == [("live_only_on_qa", "warn")]
 
+    def test_on_qa_while_timeline_waits_for_qa_to_start_is_not_a_check(self):
+        # #4840: development and testing done, code on the QA server, QA not started yet (not in the developer's hands)
+        pending = _timeline("QA pending", Development="done", Testing="done", QA="not started")
+        assert _flags("1002", "before qa", timeline=pending) == [("awaiting_qa", "wait")]
+        text = rn.note_flags(rn.ticket_row("1002", {"duell-admin": ADMIN}, NOW), "before qa", NEWEST, timeline=pending)[0]["text"]
+        assert "Before QA (QA pending)" in text and "waiting for a tester to start QA" in text
+        assert _flags("1002", "before qa", timeline=_timeline("Testing completed")) == [("awaiting_qa", "wait")]
+        # the stages alone say it when the stage name is something else
+        assert _flags("1002", "before qa", timeline=_timeline("", Development="done", Testing="skipped", QA="not started")) == [
+            ("awaiting_qa", "wait")]
+
+    def test_on_qa_while_timeline_is_still_in_development_is_a_check_with_the_stage_in_brackets(self):
+        dev = _timeline("Development in progress", Development="in progress", Testing="not started", QA="not started")
+        assert _flags("1002", "before qa", timeline=dev) == [("on_qa_before_qa", "warn")]
+        text = rn.note_flags(rn.ticket_row("1002", {"duell-admin": ADMIN}, NOW), "before qa", NEWEST, timeline=dev)[0]["text"]
+        assert text.endswith("but Timeline is still Before QA (Development in progress).")
+        assert not pc.waiting_for_qa(_timeline("QA pending", release_state="in qa"))
+        assert not pc.waiting_for_qa(None)
+
+    def test_stage_label_adds_timelines_own_stage_name_only_when_it_says_more(self):
+        assert rn.stage_label("before qa", {"stage_status": "QA pending"}) == "Before QA (QA pending)"
+        assert rn.stage_label("live", {"stage_status": "Live"}) == "Live"
+        assert rn.stage_label("in qa") == "In QA" and rn.stage_label(None) == ""
+
     def test_agreeing_tickets_have_no_flags(self):
+        assert _flags("1003", "in qa", timeline=_timeline("QA in progress", release_state="in qa")) == [("long_on_qa", "info")]
+
         for issue, stage in [("1001", "live"), ("1002", "in qa"), ("1002", "qa approved"), ("9999", "before qa"), ("9999", "live")]:
             assert _flags(issue, stage) == [], (issue, stage)
 
@@ -193,6 +236,46 @@ class TestFlags:
         assert on_qa(14, 2) == ["long_on_qa"]  # two weeks
         assert on_qa(9, 3) == ["long_on_qa"]  # carried through three QA releases (#6193: 3 releases, 15 days)
         assert on_qa(40, 5) == ["long_on_qa"] and _flags("1003", "live") == [("live_only_on_qa", "warn")]  # live: said otherwise
+
+
+# ---- the release date on Timeline's Roadmap -----------------------------------------------------------------
+TODAY = dt.date(2026, 12, 4)
+
+
+def _plan_flags(issue, release_state, release_date, stage_status=""):
+    timeline = {"release_state": release_state, "release_date": release_date, "stage_status": stage_status, "stages": {}}
+    ticket = rn.ticket_row(issue, {"duell-admin": ADMIN}, NOW)
+    plan = pc.planned_release(timeline, ticket["state"] == "released", TODAY)
+    return rn.plan_flags(ticket, plan, {"duell-admin": ADMIN}, rn.stage_label(release_state, timeline))
+
+
+class TestPlanFlags:
+    def test_a_production_release_after_the_date_left_it_out(self):
+        flags = _plan_flags("1003", "qa approved", "2026-11-20")
+        assert [(f["key"], f["level"]) for f in flags] == [("release_missed", "warn")]  # a check, never a mismatch
+        assert flags[0]["text"] == ("Planned for production on 20.11.2026 (Timeline's Roadmap), but the production release "
+                                    "duell-admin v2 of 24.11.2026 does not list it.")
+
+    def test_no_production_release_since_the_date(self):
+        flags = _plan_flags("1003", "qa approved", "2026-11-28")
+        assert [(f["key"], f["level"]) for f in flags] == [("release_late", "warn")]
+        assert "6 days ago, and no production release of duell-admin has been published since" in flags[0]["text"]
+
+    def test_it_went_out_after_the_date_and_came_back_for_more(self):
+        assert _plan_flags("1002", "in qa", "2026-11-22") == []  # v2 of 24.11 lists it; it is on QA again since
+
+    def test_a_near_date_that_is_not_ready(self):
+        flags = _plan_flags("1003", "in qa", "2026-12-06", "QA in progress")
+        assert [(f["key"], f["level"]) for f in flags] == [("release_not_ready", "warn")]
+        assert flags[0]["text"] == "Planned for production on 06.12.2026 (in 2 days), but Timeline says In QA (QA in progress)."
+        off_qa = _plan_flags("9999", "before qa", "2026-12-05", "Development in progress")[0]["text"]
+        assert "(tomorrow), but Timeline says Before QA (Development in progress), and no current QA release lists it." in off_qa
+
+    def test_ready_released_or_far_off_is_fine(self):
+        assert _plan_flags("1003", "qa approved", "2026-12-06") == []  # QA approved: ready
+        assert _plan_flags("1003", "in qa", "2026-12-20") == []  # not near yet
+        assert _plan_flags("1001", "live", "2026-11-01") == []  # released
+        assert _plan_flags("1003", "in qa", None) == []  # no date set
 
 
 # ---- the report ---------------------------------------------------------------------------------------------
@@ -247,6 +330,22 @@ class TestReport:
         assert report["tickets"][1]["title"] == "Ticket 1003"  # Timeline gave no title: the note's
         assert report["tickets"][2]["flags"] == [] and report["tickets"][3]["timeline"] is None
 
+    def test_the_timeline_row_reaches_the_flags(self):
+        status = {**STATUS, "1003": {**STATUS["1003"], "stage_status": "QA pending"}}
+        report = self.build(status_lookup=lambda ids: [status[i] for i in ids])
+        waiting = next(t for t in report["tickets"] if t["issue"] == "1003")
+        assert [(f["key"], f["level"]) for f in waiting["flags"]] == [("awaiting_qa", "wait"), ("long_on_qa", "info")]
+        assert waiting["timeline"]["stage_status"] == "QA pending"
+
+    def test_the_roadmap_release_date_reaches_the_ticket(self):
+        status = {**STATUS, "1003": {**STATUS["1003"], "release_state": "qa approved", "release_date": "2026-11-12"}}
+        report = self.build(status_lookup=lambda ids: [status[i] for i in ids])
+        t = next(t for t in report["tickets"] if t["issue"] == "1003")
+        assert t["timeline"]["release_date"] == "2026-11-12" and t["plan"]["state"] == "late"
+        assert [f["key"] for f in t["plan"]["flags"]] == ["release_late"]  # v1 of 10.11 came before the date, none since
+        assert not any(f["key"].startswith("release_") for f in t["flags"])  # its own list, not a mismatch
+        assert next(t for t in report["tickets"] if t["issue"] == "1001")["plan"] is None
+
     def test_a_timeline_failure_keeps_the_notes(self):
         def broken(ids):
             raise PermissionError("token expired")
@@ -259,6 +358,49 @@ class TestReport:
         report = self.build(runner=fake_runner(_pages(), fail={"Panteon-norway/duell-pos": "HTTP 403"}))
         assert "duell-pos" in report["errors"] and {r["repo"] for r in report["releases"]} == {"duell-admin"}
         assert all(t["unread"] == ["duell-pos"] for t in report["tickets"])
+
+    def test_a_draft_is_listed_but_never_counted(self):
+        pages = _pages()
+        draft = _release("v2", "2026-12-02", ["1003", "1004"], draft=True, published_at=None, id=7,
+                         name="Draft Release note 05.12.2026 v2")
+        pages["Panteon-norway/duell-admin"].insert(0, draft)
+        report = self.build(runner=fake_runner(pages))
+        first = report["releases"][0]
+        assert first["draft"] and first["tag"] == "v2" and not first["current"] and first["mine"] == ["1003", "1004"]
+        assert [r["tag"] for r in report["releases"][1:]] == ["p1-qa", "v2-qa", "v1", "v1-qa"]
+        by_issue = {t["issue"]: t for t in report["tickets"]}
+        assert by_issue["1003"]["state"] == "on_qa" and by_issue["1004"]["state"] == "dropped"  # as without the draft
+        assert [(d["tag"], d["planned_for"]) for d in by_issue["1003"]["drafts"]] == [("v2", "2026-12-05")]
+        assert by_issue["1001"]["drafts"] == [] and report["newest_qa"]["duell-admin"]["tag"] == "v2-qa"
+        assert rn.apply_ignored(report, {"1003": {"title": "", "note": "", "ignored_at": "2026-12-04T10:00:00"}})["releases"][0]["mine"] == ["1004"]
+
+    def test_an_upcoming_draft_explains_what_it_will_publish(self):
+        pages = _pages()
+        status = {**STATUS, "1003": {**STATUS["1003"], "release_state": "live", "release_date": "2026-11-12"},
+                  "1001": {**STATUS["1001"], "release_state": "in qa"}}
+        drafts = [_release("v3", "2026-12-03", ["1003"], draft=True, published_at=None, id=9, name="Draft Release note 05.12.2026 v3"),
+                  _release("v2", "2026-12-01", ["1001"], draft=True, published_at=None, id=8),  # older: a leftover
+                  _release("v3-qa", "2026-12-02", ["1001"], draft=True, published_at=None, id=7)]
+        pages["Panteon-norway/duell-admin"][:0] = drafts
+        report = self.build(runner=fake_runner(pages), status_lookup=lambda ids: [status[i] for i in ids])
+        by_tag = {r["tag"]: r for r in report["releases"] if r["draft"]}
+        assert by_tag["v3"]["upcoming"] and not by_tag["v2"]["upcoming"] and by_tag["v3-qa"]["upcoming"]
+        live = next(t for t in report["tickets"] if t["issue"] == "1003")
+        assert live["state"] == "on_qa" and live["flags"] == []  # deployed, its production note not published yet
+        assert live["plan"]["state"] == "live" and live["drafts"][0]["upcoming"]
+        in_qa = next(t for t in report["tickets"] if t["issue"] == "1001")
+        assert in_qa["flags"] == []  # In QA, and the QA release being prepared lists it
+        pages["Panteon-norway/duell-admin"].pop(2)  # without the QA draft the leftover production draft explains nothing
+        report = self.build(runner=fake_runner(pages), status_lookup=lambda ids: [status[i] for i in ids])
+        assert [f["key"] for f in next(t for t in report["tickets"] if t["issue"] == "1001")["flags"]] == ["qa_not_in_release"]
+        without = self.build(status_lookup=lambda ids: [status[i] for i in ids])
+        assert [f["key"] for f in next(t for t in without["tickets"] if t["issue"] == "1003")["flags"]] == ["live_only_on_qa"]
+
+    def test_an_upcoming_draft_with_the_same_tag_as_a_published_release_is_a_leftover(self):
+        drafts = [{**rn.shape_release(_release("v1", "2026-12-01", [], draft=True, published_at=None, id=1), "duell-admin")},
+                  {**rn.shape_release(_release("v9-qa", "2026-11-01", [], draft=True, published_at=None, id=2), "duell-admin")}]
+        rn.mark_upcoming(drafts, {"duell-admin": _shaped("duell-admin", [_release("v1", "2026-12-02", [])])})
+        assert [d["upcoming"] for d in drafts] == [False, True]
 
     def test_an_unknown_subscription_list_fails_the_build(self):
         def broken():
@@ -311,3 +453,18 @@ def test_apply_ignored_moves_tickets_and_keeps_the_report():
     assert "ignored" not in report
     assert rn.apply_ignored(None, ignored) is None
     assert rn.apply_ignored(report, {})["ignored"] == []
+
+
+def test_coverage_keeps_its_own_ignore_list(tmp_path):
+    base = str(tmp_path)
+    rn.ignore_ticket(base, "6110", "not a mismatch", "Omit taxCode", now=NOW)
+    rn.ignore_ticket(base, "4542", "reverted on purpose", "Stock", now=NOW, page="coverage")
+    assert list(rn.ignored_tickets(base)) == ["6110"]  # Releases' list
+    assert rn.ignored_tickets(base, page="coverage") == {"4542": {"title": "Stock", "note": "reverted on purpose",
+                                                                  "ignored_at": "2026-12-04T12:00:00"}}
+    with pytest.raises(LookupError):
+        rn.unignore_ticket(base, "6110", page="coverage")  # ignored on Releases only
+    rn.unignore_ticket(base, "4542", page="coverage")
+    assert rn.ignored_tickets(base, page="coverage") == {} and list(rn.ignored_tickets(base)) == ["6110"]
+    with pytest.raises(ValueError):
+        rn.ignored_tickets(base, page="planner; DROP")

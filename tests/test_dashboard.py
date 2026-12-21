@@ -514,8 +514,36 @@ class TestCoverage:
         client = self.app(tmp_path, builder, cache)
         response = client.post("/api/coverage", headers={"X-Timeline-Desk": "1"})
         assert response.status_code == 502 and "git is not installed" in response.json()["error"]
-        assert client.get("/api/coverage").json()["report"] == {"tickets": [], "errors": {}}
+        assert client.get("/api/coverage").json()["report"] == {"tickets": [], "errors": {}, "ignored": []}
         assert cache.step is None
+
+    def test_ignore_list_is_its_own_and_applies_on_read_without_a_rebuild(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("PANTEON_BEARER_TOKEN", "tok")
+        import release_notes
+
+        guard = {"X-Timeline-Desk": "1"}
+        cache = dashboard.CoverageCache()
+        cache.report = {"tickets": [{"issue": "4542", "title": "Stock", "state": "dropped", "repos": {}, "flags": [{"level": "missing"}]},
+                                    {"issue": "5116", "title": "Staging", "state": "on_qa", "repos": {}, "flags": []}],
+                        "errors": {}}
+        calls = []
+        client = self.app(tmp_path, lambda **kw: calls.append(kw), cache)
+        assert client.post("/api/coverage/ignore", json={"issue": "4542"}).status_code == 403  # no header
+        response = client.post("/api/coverage/ignore", json={"issue": "4542", "note": "reverted on purpose"}, headers=guard)
+        report = response.json()["report"]
+        assert [t["issue"] for t in report["tickets"]] == ["5116"]
+        ignored = report["ignored"][0]
+        assert ignored["issue"] == "4542" and ignored["ignored"]["note"] == "reverted on purpose"
+        assert ignored["flags"] == [{"level": "missing"}]  # its row stays for the Ignored tile
+        assert client.get("/api/coverage").json()["report"]["ignored"][0]["issue"] == "4542"
+        assert [t["issue"] for t in cache.report["tickets"]] == ["4542", "5116"]  # the cached report is not changed
+        assert release_notes.ignored_tickets(str(tmp_path)) == {}  # the Releases page's list is separate
+        assert client.post("/api/coverage/ignore", json={"issue": "abc"}, headers=guard).status_code == 400
+        assert client.delete("/api/coverage/ignore/4542").status_code == 403
+        back = client.delete("/api/coverage/ignore/4542", headers=guard).json()["report"]
+        assert back["ignored"] == [] and [t["issue"] for t in back["tickets"]] == ["4542", "5116"]
+        assert client.delete("/api/coverage/ignore/4542", headers=guard).status_code == 404
+        assert calls == []  # nothing was rebuilt
 
     def test_scheduler_rebuilds_then_waits_and_survives_failure(self):
         import threading
@@ -657,6 +685,44 @@ def test_a_coverage_caller_that_waited_gets_the_rebuild_it_waited_for():
     assert out["report"] == {"tickets": [], "fresh": True} and calls == []  # not built a second time
     dashboard.run_coverage(cache, lambda **kw: calls.append(kw) or {"tickets": []}, {}, None)
     assert len(calls) == 1  # a later caller does rebuild
+
+
+def test_run_coverage_does_not_cache_report_with_timeline_error():
+    cache = dashboard.CoverageCache()
+    calls = []
+
+    def builder(**kw):
+        calls.append(1)
+        if len(calls) == 1:
+            return {"tickets": [{"issue": "4840"}], "timeline_error": "RemoteDisconnected"}
+        return {"tickets": [{"issue": "4840", "title": "OK"}], "timeline_error": None}
+
+    first = dashboard.run_coverage(cache, builder, {}, None)
+    assert first["timeline_error"] == "RemoteDisconnected"
+    assert cache.report is None and cache.error == "RemoteDisconnected" and cache.finished_at is None
+
+    second = dashboard.run_coverage(cache, builder, {}, None)
+    assert len(calls) == 2 and second["timeline_error"] is None
+    assert cache.report == second and cache.error is None and cache.finished_at is not None
+
+
+def test_run_release_notes_does_not_cache_report_with_timeline_error():
+    cache = dashboard.ReportCache()
+    calls = []
+
+    def builder(**kw):
+        calls.append(1)
+        if len(calls) == 1:
+            return {"tickets": [{"issue": "4840"}], "timeline_error": "RemoteDisconnected"}
+        return {"tickets": [{"issue": "4840", "title": "OK"}], "timeline_error": None}
+
+    first = dashboard.run_release_notes(cache, builder, {})
+    assert first["timeline_error"] == "RemoteDisconnected"
+    assert cache.report is None and cache.error == "RemoteDisconnected" and cache.finished_at is None
+
+    second = dashboard.run_release_notes(cache, builder, {})
+    assert len(calls) == 2 and second["timeline_error"] is None
+    assert cache.report == second and cache.error is None and cache.finished_at is not None
 
 
 def test_config_reads_git_authors(tmp_path):

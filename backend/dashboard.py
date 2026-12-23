@@ -908,24 +908,6 @@ def create_app(
         return _respond(lambda: workflow.read_transcript(request.path_params["issue"], int(request.path_params["run_id"]),
                                                           base_dir, claude_home))
 
-    def api_events(request: Request):
-        params = request.query_params
-        split = lambda key: [v for v in params.get(key, "").replace(",", " ").split() if v]
-        return _respond(lambda: {
-            **task_events.list_events(base_dir, split("issues"), split("kinds"),
-                                      int(params.get("limit") or 200), params.get("before") or None),
-            "watchlist": task_events.list_watchlist(base_dir),
-        })
-
-    def api_events_marker(request: Request):
-        return _respond(lambda: task_events.events_marker(base_dir))
-
-    def api_events_sync(request: Request):
-        denied = guarded(request)
-        if denied:
-            return denied
-        return _respond(lambda: task_events.sync_watchlist(headers(), base_dir))
-
     async def api_watch(request: Request):
         denied = guarded(request)
         if denied:
@@ -1104,9 +1086,6 @@ def create_app(
         Route("/api/jira/cards", api_jira_add, methods=["POST"]),
         Route("/api/jira/cards/{issue}/move", api_jira_move, methods=["POST"]),
         Route("/api/jira/cards/{issue}", api_jira_remove, methods=["DELETE"]),
-        Route("/api/events", api_events),
-        Route("/api/events/marker", api_events_marker),
-        Route("/api/events/sync", api_events_sync, methods=["POST"]),
         Route("/api/watchlist", lambda request: _respond(lambda: {"watchlist": task_events.list_watchlist(base_dir)})),
         Route("/api/watchlist", api_watch, methods=["POST"]),
         Route("/api/watchlist/{issue}", api_unwatch, methods=["DELETE"]),

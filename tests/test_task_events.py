@@ -1,4 +1,5 @@
 """Event history of watched tasks. No network: the client calls are monkeypatched."""
+import sqlite3
 from datetime import datetime
 
 import pytest
@@ -10,6 +11,18 @@ import panteon_client as pc
 import task_events as te
 
 NOW = datetime(2026, 10, 27, 12, 0, 0)
+
+
+def _stored_events(base):
+    """Every stored event, newest first; [] without a database."""
+    conn = pc._open_planner_db(base, create=False)
+    if conn is None:
+        return []
+    try:
+        conn.row_factory = sqlite3.Row
+        return [dict(r) for r in conn.execute("SELECT * FROM task_events ORDER BY occurred_at DESC, id DESC")]
+    finally:
+        conn.close()
 
 
 def _item(id, field, created, old=None, new=None, **extra):
@@ -88,7 +101,7 @@ class TestSync:
         fake_api["items"].clear()                       # a task nobody has touched yet
         te.watch_task(5, "15033", "Five", base, now=NOW)
         te.sync_watchlist({}, base, now=NOW)
-        (e,) = te.list_events(base)["events"]
+        (e,) = _stored_events(base)
         assert (e["kind"], e["body"], e["employee"], e["occurred_at"]) == ("created", "Spec", "Ola", "2026-06-20T09:00:00")
         assert te.sync_watchlist({}, base, now=NOW)["new_events"] == 0
 
@@ -121,7 +134,7 @@ class TestSync:
         result = te.sync_watchlist({}, str(tmp_path), now=NOW)
         assert result["removed"] == ["5"] and result["new_events"] == 0
         assert te.list_watchlist(str(tmp_path)) == []
-        assert te.list_events(str(tmp_path))["events"] == []
+        assert _stored_events(str(tmp_path)) == []
 
     def test_a_task_paused_by_an_older_version_is_purged(self, fake_api, tmp_path):
         te.watch_task(5, None, "", str(tmp_path), now=NOW)
@@ -131,7 +144,7 @@ class TestSync:
         conn.commit()
         conn.close()
         assert te.sync_watchlist({}, str(tmp_path), now=NOW)["removed"] == ["5"]
-        assert te.list_watchlist(str(tmp_path)) == [] and te.list_events(str(tmp_path))["events"] == []
+        assert te.list_watchlist(str(tmp_path)) == [] and _stored_events(str(tmp_path)) == []
 
     def test_one_failure_does_not_stop_the_others(self, fake_api, tmp_path):
         for i in (404, 5):
@@ -143,45 +156,9 @@ class TestSync:
         te.watch_task(5, None, "", str(tmp_path), now=NOW)
         te.sync_watchlist({}, str(tmp_path), now=NOW)
         assert te.unwatch_task(5, str(tmp_path)) is True
-        assert te.list_events(str(tmp_path))["events"] == []
+        assert _stored_events(str(tmp_path)) == []
         assert te.list_watchlist(str(tmp_path)) == []
         assert te.unwatch_task(5, str(tmp_path)) is False
-
-
-class TestListEvents:
-    @pytest.fixture
-    def base(self, fake_api, tmp_path):
-        for i in (5, 6):
-            te.watch_task(i, "15033", f"T{i}", str(tmp_path), now=NOW)
-        te.sync_watchlist({}, str(tmp_path), now=NOW)
-        return str(tmp_path)
-
-    def test_newest_first_across_tasks_with_id_tiebreak(self, base):
-        events = te.list_events(base)["events"]
-        stamps = [(e["occurred_at"], e["id"]) for e in events]
-        assert stamps == sorted(stamps, reverse=True)
-        assert events[0]["occurred_at"] == "2026-08-02T09:00:00"
-
-    def test_filters(self, base):
-        only = te.list_events(base, issues=[6], kinds=["comment", "status"])
-        assert {e["issue_number"] for e in only["events"]} == {"6"}
-        assert {e["kind"] for e in only["events"]} == {"comment", "status"}
-        assert set(only["tasks"]) == {"6"} and only["tasks"]["6"]["url"].endswith("/list/15033/edit/6")
-
-    def test_paging_with_cursor(self, base):
-        seen, cursor = [], None
-        while True:
-            page = te.list_events(base, limit=3, before=cursor)
-            seen += [(e["issue_number"], e["id"]) for e in page["events"]]
-            cursor = page["next"]
-            if not cursor:
-                break
-        assert len(seen) == len(set(seen)) == 10
-
-    def test_bad_cursor_and_empty_db(self, base, tmp_path):
-        with pytest.raises(ValueError):
-            te.list_events(base, before="x")
-        assert te.list_events(str(tmp_path / "none"))["events"] == []
 
 
 class TestDashboard:
@@ -203,7 +180,6 @@ class TestDashboard:
     def test_writes_need_the_header(self, client):
         assert client.post("/api/watchlist", json={"issue": "5"}).status_code == 403
         assert client.delete("/api/watchlist/5").status_code == 403
-        assert client.post("/api/events/sync").status_code == 403
 
     def test_watch_needs_a_task_that_exists_in_timeline(self, client):
         assert client.post("/api/watchlist", json={"issue": "404"}, headers=self.G).status_code == 404
@@ -221,30 +197,13 @@ class TestDashboard:
         body = client.post("/api/watchlist", json={"issue": "77"}, headers=self.G).json()
         assert [w["issue_number"] for w in body["watchlist"]] == ["77"]
 
-    def test_watch_backfills_and_feed_reads(self, client):
+    def test_watch_backfills_and_unwatch_deletes(self, client):
         body = client.post("/api/watchlist", json={"issue": "5"}, headers=self.G).json()
         assert body["sync"]["new_events"] == 5 and body["watchlist"][0]["issue_number"] == "5"
-        feed = client.get("/api/events?kinds=comment,status").json()
-        assert [e["kind"] for e in feed["events"]] == ["status", "comment"] or {e["kind"] for e in feed["events"]} == {"status", "comment"}
-        assert feed["watchlist"][0]["events"] == 5
-        assert client.delete("/api/watchlist/5", headers=self.G).status_code == 200
+        assert client.get("/api/watchlist").json()["watchlist"][0]["events"] == 5
+        assert client.delete("/api/watchlist/5", headers=self.G).json()["deleted_events"] == 5
         assert client.delete("/api/watchlist/5", headers=self.G).status_code == 404
 
-
-
-def test_events_marker_changes_when_events_are_stored(fake_api, tmp_path):
-    base = str(tmp_path)
-    assert te.events_marker(base) == {"max_id": 0, "count": 0}  # no database yet, and none is created
-    assert not (tmp_path / "database").exists()
-    te.watch_task(5, "15033", "Five", base, now=NOW)
-    te.sync_watchlist({}, base, now=NOW)
-    before = te.events_marker(base)
-    assert before["count"] == 5
-    assert te.events_marker(base) == before  # unchanged while nothing is stored
-    fake_api["items"].append(_item(5, "Comment Added", "27.10.2026 10:00", task_comment={"description": "hi"}))
-    te.sync_watchlist({}, base, now=NOW)
-    after = te.events_marker(base)
-    assert after["count"] == 6 and after["max_id"] > before["max_id"]
 
 
 class TestMySubscribedIssues:

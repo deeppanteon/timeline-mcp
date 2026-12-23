@@ -698,9 +698,8 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: 0.85; 
 .watch[aria-pressed="true"] { color: var(--progress); }
 .watch:disabled { opacity: 0.5; cursor: progress; }
 
-/* ---- Timeline tab: events of watched tasks ---------------------------------- */
+/* ---- event feeds (Changes tab, the Jira panel's History tab) ------------------ */
 .tl-page { width: 100%; }
-.tl-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px 24px; margin-bottom: 18px; }
 .tl-summary { display: flex; flex-wrap: wrap; gap: 12px; }
 .tl-tile { display: grid; grid-template-columns: auto auto; grid-template-rows: auto auto; column-gap: 10px; align-items: center; align-content: center; padding: 8px 14px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); }
 .tl-tile b { grid-row: 1 / span 2; font-size: 24px; font-weight: 800; line-height: 1; letter-spacing: -0.02em; }
@@ -720,21 +719,7 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: 0.85; 
 .tl-kind.status[aria-pressed="true"] svg { color: var(--done); }
 .tl-kind.field[aria-pressed="true"] svg { color: var(--progress); }
 .tl-kind.commit[aria-pressed="true"] svg { color: var(--violet); }
-.tl-search { flex: 1 1 260px; min-width: 200px; max-width: 420px; font: inherit; padding: 8px 14px; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 999px; }
-.tl-search::placeholder { color: var(--muted); }
 
-.tl-chips { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 22px; }
-.tl-chip { --hue: 210; display: inline-flex; align-items: center; max-width: 100%; border: 1px solid var(--line); border-radius: 999px; background: var(--surface); overflow: hidden; }
-.tl-chip-main { display: inline-flex; align-items: center; gap: 7px; min-width: 0; font: 600 13px var(--font); padding: 4px 6px 4px 11px; border: 0; background: transparent; color: var(--ink); cursor: pointer; }
-.tl-chip-main i { flex: none; width: 9px; height: 9px; border-radius: 50%; background: hsl(var(--hue) 75% 68%); }
-.tl-chip-main b { font-family: var(--mono); }
-.tl-chip-main small { font: 600 11px var(--mono); color: var(--muted); padding: 0 6px; border-radius: 999px; background: var(--bg); }
-.tl-chip:hover { border-color: hsl(var(--hue) 60% 62%); }
-.tl-chip:has([aria-pressed="true"]) { border-color: hsl(var(--hue) 80% 66%); background: color-mix(in srgb, hsl(var(--hue) 80% 66%) 42%, var(--surface)); box-shadow: 0 0 0 2px hsl(var(--hue) 80% 66%), 0 0 14px color-mix(in srgb, hsl(var(--hue) 80% 66%) 55%, transparent); border-radius: 6px; }
-.tl-chip:has([aria-pressed="true"]) .tl-chip-main b { color: var(--ink); }
-.tl-chip:has([aria-pressed="true"]) .tl-chip-main i { box-shadow: 0 0 0 3px color-mix(in srgb, hsl(var(--hue) 80% 66%) 45%, transparent); }
-.tl-chips:has([aria-pressed="true"]) .tl-chip:not(:has([aria-pressed="true"])) { opacity: 0.55; }
-.tl-chips:has([aria-pressed="true"]) .tl-chip:not(:has([aria-pressed="true"])):hover { opacity: 1; }
 .tl-dialog { width: min(520px, calc(100vw - 32px)); padding: 20px 22px; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); }
 .tl-dialog::backdrop { background: var(--scrim); }
 .tl-dialog header { display: flex; align-items: center; justify-content: space-between; }
@@ -761,13 +746,6 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: 0.85; 
 .tl-modal label { display: block; margin-top: 14px; font-size: 13px; font-weight: 600; }
 .tl-modal textarea { display: block; margin-top: 6px; font-family: var(--font); }
 .tl-modal-problem { margin: 8px 0 0; color: var(--blocked); font-size: 13px; }
-.tl-watch-list { list-style: none; margin: 12px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
-.tl-watch-list li { display: flex; align-items: center; gap: 10px; padding: 8px 10px; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; }
-.tl-watch-task { --hue: 210; display: flex; align-items: flex-start; gap: 7px; flex: 1; min-width: 0; }
-.tl-watch-task i { flex: none; width: 9px; height: 9px; margin-top: 6px; border-radius: 50%; background: hsl(var(--hue) 75% 68%); }
-.tl-watch-task b { flex: none; font-family: var(--mono); }
-.tl-watch-title { min-width: 0; color: var(--muted); overflow-wrap: anywhere; }  /* the whole name, wrapped */
-.tl-watch-list small { color: var(--muted); white-space: nowrap; }
 
 /* the feed: one rail, an icon node per event, day headers that stick */
 .tl-feed { --when: 84px; --pad: calc(var(--when) + 56px); list-style: none; margin: 0; padding: 0; position: relative; }
@@ -829,14 +807,6 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: 0.85; 
 .tl-sha { font: 600 12px var(--mono); padding: 1px 7px; border-radius: 4px; background: var(--bg); border: 1px solid var(--line); color: var(--violet); }
 a:hover > .tl-sha { border-color: var(--violet); }
 .tl-commit-msg { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
-
-.tl-footer { display: flex; justify-content: center; padding: 18px 0 8px var(--pad); }
-.tl-empty { padding-left: var(--pad); }
-.tl-hero { max-width: 520px; margin: 64px auto; padding: 36px 32px; text-align: center; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); }
-.tl-hero-star { font-size: 44px; line-height: 1; color: var(--progress); }
-.tl-hero h2 { margin: 12px 0 6px; font-size: 22px; }
-.tl-hero p { margin: 0 0 20px; color: var(--muted); }
-.tl-hero .btn { text-decoration: none; display: inline-block; }
 
 @media (max-width: 640px) {
   .tl-feed { --when: 52px; --pad: calc(var(--when) + 50px); }
@@ -1008,15 +978,7 @@ a:hover > .tl-sha { border-color: var(--violet); }
 .jira-card .head .badge.support { margin-left: 0; }
 .jira-pick-section { display: flex; align-items: center; gap: 8px; margin: 6px 0 0; font-size: 12px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
 .trow .badge.support { margin-left: 8px; }
-.tl-task .badge.support, .tl-taskline .badge.support, .tl-chip .badge.support, .tl-watch-task .badge.support { flex: none; font-weight: 600; }
-.tl-chip-main .badge.support { margin-right: 2px; }
-/* The "tasks watched" tile lists every watched task on hover or focus. */
-.tl-tile.has-hover { position: relative; cursor: default; }
-.tl-hover-list { display: none; position: absolute; top: 100%; left: 0; z-index: 6; width: max-content; max-width: calc(100vw - 56px); max-height: 60vh; overflow: auto; margin: 0; padding: 6px; list-style: none; background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35); text-align: left; }
-.tl-tile.has-hover:hover .tl-hover-list, .tl-tile.has-hover:focus-within .tl-hover-list, .tl-tile.has-hover:focus .tl-hover-list { display: block; }
-.tl-hover-list li { padding: 4px 8px; font-size: 13px; line-height: 1.4; color: var(--ink); white-space: nowrap; }
-.tl-hover-list strong { font-family: var(--mono); color: var(--accent-strong); }
-.tl-hover-list .badge.support { margin-left: 8px; align-self: auto; font-size: 11px; letter-spacing: 0; text-transform: none; }
+.tl-task .badge.support { flex: none; font-weight: 600; }
 
 /* ---- open in Timeline: the button next to a task title ----------------------- */
 .open-tl { display: inline-block; margin-left: 6px; padding: 0 5px; border: 1px solid var(--line); border-radius: 5px; color: var(--accent-ink); font: 700 12px/18px var(--font); text-decoration: none; cursor: pointer; vertical-align: baseline; white-space: nowrap; }
@@ -1036,13 +998,6 @@ a:hover > .tl-sha { border-color: var(--violet); }
 .commit-entry small { color: var(--muted); font-size: 12px; }
 /* a field change (group, status, tab, …) between the comments */
 .change-entry .tl-change { margin: 6px 0 4px; }
-
-.tl-taskline { display: inline-flex; align-items: baseline; flex-wrap: wrap; gap: 4px 6px; min-width: 0; max-width: 100%; }
-.tl-taskline .open-tl, .tl-taskline .badge { margin-left: 0; }
-
-/* the watchlist is as wide as its longest title, up to the window */
-.tl-watch-dialog { width: max-content; min-width: min(520px, calc(100vw - 32px)); max-width: calc(100vw - 32px); max-height: calc(100vh - 32px); }
-.tl-watch-dialog .tl-watch-title { overflow-wrap: normal; }
 
 /* where the data comes from: icons only (see SOURCE_ICONS in app.js) */
 .sources { display: inline-flex; align-items: center; gap: 4px; margin-left: 7px; vertical-align: middle; }
@@ -1122,14 +1077,6 @@ a:hover > .tl-sha { border-color: var(--violet); }
 
 .jira-card { border-color: var(--accent); }
 .jira-task .badge.task { color: var(--accent-ink); border-color: var(--accent); margin-left: 6px; }
-
-/* an event that just arrived through the live refresh */
-.tl-event.tl-live .tl-card { animation: tl-live-glow 8s ease-out; }
-@keyframes tl-live-glow {
-  0%, 35% { box-shadow: 0 0 0 2px var(--accent), var(--shadow); background: color-mix(in srgb, var(--accent) 14%, var(--surface)); }
-  100% { box-shadow: var(--shadow); }
-}
-@media (prefers-reduced-motion: reduce) { .tl-event.tl-live .tl-card { animation: none; } }
 
 /* My tasks on the board: one colour per status section */
 .jira-task-sec { display: flex; align-items: center; justify-content: space-between; margin-top: 6px; padding: 2px 4px; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: hsl(var(--sc) 70% var(--sc-text-l)); border-bottom: 1px solid hsl(var(--sc) 50% 50% / 0.5); }

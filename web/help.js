@@ -19,7 +19,7 @@ const HELP = {
     ["Release state", "Worked out from the QA and Live stages: before QA, in QA, QA blocked, QA approved or live."],
     ["Deadline flags", "Overdue = the date has passed. Due today. Due in N days = within the next 7 days."],
     ["Support task", "A task from a project's Support list rather than its normal tabs. It gets an amber support tag."],
-    ["Watch", "Tell the desk to copy a task's full history (comments, status changes, commits …) into its database. Only watched tasks appear on the Timeline page. Tasks with a workflow are watched automatically."],
+    ["Watch", "Tell the desk to copy a task's full history (comments, status changes, commits …) into its database. Workflow signals and the latest activity on the Today page come only from watched tasks. Tasks with a workflow are watched automatically."],
     ["Snapshot", "A saved copy of your planner at one moment. The Changes page compares snapshots."],
     ["Heartbeat", "The short background check that runs every few minutes. See Background checks."],
     ["Worktree", "A separate checkout of a repository for one task, so work on a task never disturbs your main checkout. Created as <worktrees folder>/<repo>-<issue>, on a branch named <issue>-<task title>."],
@@ -104,23 +104,6 @@ const HELP = {
       know: [
         "Moving a task up or down inside the same period is not a change. A task added on top does not count as a change for those below it.",
         "Tracking starts when the database was first created; the page says since when.",
-      ] },
-    { key: "timeline", title: "Timeline", sources: ["db"],
-      purpose: "One feed of everything that happened on the tasks you watch: comments, status changes, field changes and (if you switch them on) commits.",
-      from: [
-        ["Events of watched tasks", "db", "Our database. Timeline already stores every event with an id, author and time, so the desk copies them; nothing is guessed."],
-      ],
-      use: [
-        "Watch a task with the star button on the Task page's lists, or in the watchlist dialog at the top of this page.",
-        "Filter by event type, by task, or search the loaded events. Your choices are remembered in this browser.",
-        "Commits are hidden until you switch them on. Click the task name on a card to open the task.",
-        "The watchlist dialog shows every watched task; Stop watching removes the task and deletes its stored events.",
-      ],
-      refresh: "The page updates itself: it checks the local database every 2 seconds and adds new events at the top with a brief glow, keeping your filters and scroll position. Events reach the database when the live socket tells the background check to run (within a few seconds), or at the latest on the next heartbeat (one request per watched task). The Refresh button syncs the watched tasks right away, then reads the database.",
-      how: "The first sync of a task copies its whole history. After that only new events are added. A task that is closed in Timeline is removed from the watchlist automatically, together with its stored events.",
-      know: [
-        "Times are Timeline's own clock (not converted).",
-        "An event that happened in Timeline but is not shown yet probably has not been synced: press Refresh.",
       ] },
     { key: "coverage", title: "Coverage", sources: ["db", "git"],
       purpose: "Which of your commits are on qa-release and on production, per ticket, in duell-admin and duell-pos, and which are missing. Information only: nothing here changes git or Timeline; it stores only its own ignore list and, through the Jira chip, the Jira board.",
@@ -245,8 +228,8 @@ const HELP = {
   trouble: [
     ["The page says authentication failed", "Your token or cookie has expired or is missing. Update .env and restart the service. (The check_auth tool of the timeline MCP server says which.)"],
     ["Planner is empty or says the user was not found", "Empty = you really have no tasks there. \"Not found\" = the user id is wrong: set --user-id or PANTEON_USER_ID."],
-    ["A task I know about is not on the Timeline page", "Only watched tasks are copied. Watch it first; its history is copied when you do."],
-    ["Something changed in Timeline but not here", "Pages that read our database (Changes, Timeline, Workflows) trail Timeline by up to one heartbeat. Press Refresh to check right now."],
+    ["A task's latest comment is missing on the Today page", "Only watched tasks are copied. Watch it first; its history is copied when you do."],
+    ["Something changed in Timeline but not here", "Pages that read our database (Changes, Workflows) trail Timeline by up to one heartbeat. Press Refresh to check right now."],
     ["Task not found", "Timeline does not know that issue number, or you typed a list link instead of a task link."],
     ["No Open in Timeline button on a task", "The button needs the task's board code. It is learned from the Planner and the lists you have opened. Open the Task page's list first."],
     ["No PR badges or Pull requests box", "The PR guard is built in the background (about 10 seconds) when a page with badges opens and the last one is over 30 minutes old, and covers only your tickets in QA or going live. Make sure the duell-admin checkout exists and its origin is right."],

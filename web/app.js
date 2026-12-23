@@ -11,7 +11,7 @@ const main = document.getElementById("view");
 let pageEl = main;
 const currentView = () => pageEl;
 const timelineUrls = new Map(); // issue number -> its Timeline URL, learned from every API response
-const cache = { supportIds: null, jiraMine: null, jiraSupport: null, watched: new Set(), planner: null, statuses: new Map(), boards: null, projects: null, projectTasks: new Map(), workflows: null, guard: null };
+const cache = { jiraMine: null, jiraSupport: null, watched: new Set(), planner: null, statuses: new Map(), boards: null, projects: null, projectTasks: new Map(), workflows: null, guard: null };
 
 // ---- helpers --------------------------------------------------------------
 function h(tag, attrs, ...children) {
@@ -353,7 +353,7 @@ function spanText(from, to) {
 
 const RELEASE_LABEL = { "before qa": "Before QA", "in qa": "In QA", "qa blocked": "QA blocked", "qa approved": "QA approved", live: "Live" };
 
-// One "field: before → after" row, as pills (same look as the Timeline tab).
+// One "field: before → after" row, as pills (same look as the Jira panel's History tab).
 function pairRow(name, before, after) {
   return h("div", { class: "tl-change" },
     h("span", { class: "tl-field" }, name),
@@ -525,7 +525,7 @@ async function showChanges(quiet = false, check = false) {
   }, CHANGES_REFRESH_MS);
 }
 
-// ---- timeline (events of watched tasks) -------------------------------------
+// ---- watched tasks and their events ------------------------------------------
 const writeHeaders = { "X-Timeline-Desk": "1" };
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
@@ -545,7 +545,7 @@ function watchButton(issue) {
     button.textContent = on ? "★" : "☆";
     button.setAttribute("aria-pressed", String(on));
     button.setAttribute("aria-label", `${on ? "Stop watching" : "Watch"} #${id}`);
-    button.title = on ? "Watching: its changes go to the Timeline. Click to stop." : "Add this task's changes to the Timeline";
+    button.title = on ? "Watching: its history is copied into the desk. Click to stop." : "Copy this task's history into the desk";
   };
   draw();
   button.addEventListener("click", async (event) => {
@@ -577,50 +577,22 @@ const EVENT_KINDS = {
   field: { label: "Fields", verb: "updated", icon: "M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z" },
   commit: { label: "Commits", verb: "committed", icon: "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM3 12h6M15 12h6" },
 };
-// The last event types and task chosen on the Timeline page survive a reload (per browser).
+// The event types chosen in the Jira panel's History tab survive a reload (per browser).
 const FILTERS_KEY = "timeline-desk.timeline-filters";
 function loadFilters() {
-  const state = { issues: new Set(), kinds: new Set(["created", "comment", "status", "field"]), q: "" };
+  const state = { kinds: new Set(["created", "comment", "status", "field"]) };
   try {
     const saved = JSON.parse(localStorage.getItem(FILTERS_KEY) || "null");
     if (saved && Array.isArray(saved.kinds)) state.kinds = new Set(saved.kinds.filter((k) => k in EVENT_KINDS).concat(saved.kinds.includes("comment") ? ["created"] : []));
-    if (saved && Array.isArray(saved.issues)) state.issues = new Set(saved.issues.map(String));
-    if (saved && typeof saved.q === "string") state.q = saved.q;
   } catch (error) { /* storage blocked or unreadable: use the defaults */ }
   return state;
 }
 function saveFilters() {
   try {
-    localStorage.setItem(FILTERS_KEY, JSON.stringify({ kinds: [...eventsState.kinds], issues: [...eventsState.issues], q: eventsState.q }));
+    localStorage.setItem(FILTERS_KEY, JSON.stringify({ kinds: [...eventsState.kinds] }));
   } catch (error) { /* storage blocked: the choice just won't be remembered */ }
 }
 const eventsState = loadFilters();
-let eventsToken = 0;
-let liveTimer = null;
-let liveBusy = false;
-const LIVE_POLL_MS = 2000;
-
-function stopLive() {
-  clearInterval(liveTimer);
-  liveTimer = null;
-}
-
-// Watches the local event marker (a database read, never Timeline) and calls `refresh` when the stored
-// events changed, so a comment the background sync just saved appears without pressing Refresh.
-function startLive(marker, refresh) {
-  stopLive();
-  liveTimer = setInterval(async () => {
-    if (liveBusy || document.hidden) return;
-    liveBusy = true;
-    try {
-      const now = await api("/api/events/marker");
-      if (now.max_id !== marker.max_id || now.count !== marker.count) {
-        marker = now;
-        await refresh();
-      }
-    } catch (error) { /* the next tick tries again */ } finally { liveBusy = false; }
-  }, LIVE_POLL_MS);
-}
 
 function svgIcon(path, size = 16) {
   return new DOMParser().parseFromString(
@@ -675,36 +647,7 @@ function commitLine(e) {
     h("span", { class: "tl-commit-msg" }, message));
 }
 
-// The issue numbers of your support tasks, so the Timeline page can tag them. Loaded once; if the
-// request fails the tags are simply missing and the next visit tries again.
-async function loadSupportIds() {
-  if (cache.supportIds) return cache.supportIds;
-  const ids = new Set();
-  try {
-    for (const project of await getProjects()) {
-      const data = await getProjectTasks(project, SUPPORT_TAB);
-      for (const group of data.groups) for (const t of group.tasks) ids.add(String(t.issue_number));
-    }
-    cache.supportIds = ids;
-  } catch { /* the tag is a nicety */ }
-  return ids;
-}
-
-function supportTag(issue) {
-  return cache.supportIds && cache.supportIds.has(String(issue)) ? supportBadge() : null;
-}
-
-function taskPill(e, tasks) {
-  if (!tasks) return null;  // a feed about one task (the Jira board's panel) doesn't repeat which task it is
-  const task = tasks[e.issue_number] || {};
-  // The task link, the Timeline button and the support tag are siblings, so hovering one doesn't light up the others.
-  return h("span", { class: "tl-taskline" },
-    h("a", { class: "tl-task", href: `#/task/${e.issue_number}`, style: taskStyle(e.issue_number), title: task.title || "" },
-      h("b", {}, `#${e.issue_number}`), task.title ? h("span", {}, task.title) : null),
-    openInTimeline(e.issue_number, task.url), supportTag(e.issue_number));
-}
-
-function eventCard(e, tasks) {
+function eventCard(e) {
   const kind = EVENT_KINDS[e.kind] || EVENT_KINDS.field;
   const compact = e.kind === "commit" || e.kind === "field";
   return h("li", { class: `tl-event ${e.kind}${compact ? " compact" : ""}`, style: taskStyle(e.issue_number) },
@@ -715,204 +658,8 @@ function eventCard(e, tasks) {
       h("header", {},
         avatar(e.employee, e.photo, e.employee),
         h("span", { class: "tl-who" }, h("strong", {}, e.employee || "Someone"), ` ${kind.verb}`,
-          e.kind === "field" ? [" ", h("strong", {}, e.field_name)] : null),
-        taskPill(e, tasks)),
+          e.kind === "field" ? [" ", h("strong", {}, e.field_name)] : null)),
       e.kind === "comment" || e.kind === "created" ? commentBody(e) : e.kind === "commit" ? commitLine(e) : changePills(e)));
-}
-
-function eventMatches(e, tasks, q) {
-  if (!q) return true;
-  const hay = `${e.issue_number} ${((tasks || {})[e.issue_number] || {}).title || ""} ${e.employee || ""} ${e.field_name} ${e.old_value || ""} ${e.new_value || ""} ${plainText(e.body)}`.toLowerCase();
-  return q.split(/\s+/).every((word) => hay.includes(word));
-}
-
-// Modal listing the watched tasks; "Stop watching" here removes a task and deletes its stored events.
-function openWatchlist(initial, onClose) {
-  const items = initial.slice();
-  const dialog = h("dialog", { class: "tl-dialog tl-watch-dialog", "aria-label": "Watchlist" });
-  const list = h("ul", { class: "tl-watch-list" });
-  const close = () => dialog.close();
-  const draw = () => {
-    put(list, items.length ? items.map((w) => h("li", {},
-      h("span", { class: "tl-watch-task", style: taskStyle(w.issue_number) }, h("i", { "aria-hidden": "true" }), h("b", {}, `#${w.issue_number}`), h("span", { class: "tl-watch-title" }, w.title || ""), openInTimeline(w.issue_number, w.url), supportTag(w.issue_number)),
-      h("small", {}, `${w.events} events`),
-      h("button", { type: "button", class: "btn ghost small", onclick: async (ev) => {
-        ev.currentTarget.disabled = true;
-        try {
-          const r = await api(`/api/watchlist/${w.issue_number}`, { method: "DELETE", headers: writeHeaders });
-          toast(`Stopped watching #${w.issue_number}. ${plural(r.deleted_events ?? w.events, "event")} deleted.`);
-          items.splice(items.indexOf(w), 1);
-          cache.watched.delete(String(w.issue_number));
-          eventsState.issues.delete(w.issue_number);
-          draw();
-        } catch (error) { ev.currentTarget.disabled = false; toast(error.message, true); }
-      } }, "Stop watching")))
-      : h("li", { class: "note" }, "No tasks are watched."));
-  };
-  draw();
-  put(dialog, h("header", {}, h("h2", {}, "Watchlist"), h("button", { type: "button", class: "tl-dialog-x", "aria-label": "Close", onclick: close }, "×")),
-    h("p", { class: "note" }, "Stopping a watch removes the task and deletes its recorded events."), list,
-    h("footer", {}, h("button", { type: "button", class: "btn", onclick: close }, "Done")));
-  dialog.addEventListener("click", (ev) => { if (ev.target === dialog) close(); });
-  dialog.addEventListener("close", () => { dialog.remove(); onClose(); });
-  document.body.append(dialog);
-  dialog.showModal();
-}
-
-async function showTimeline(force) {
-  const view = currentView();
-  const token = ++eventsToken;
-  stopLive();
-  loading(force ? "Syncing watched tasks…" : "Loading the timeline…");
-  if (force) {
-    try {
-      const r = await api("/api/events/sync", { method: "POST", headers: writeHeaders });
-      if (r && r.new_events) toast(`${plural(r.new_events, "new event")} added.`);
-    } catch (error) { toast(error.message, true); }
-  }
-  const query = (before) => {
-    const q = new URLSearchParams({ limit: "100", kinds: [...eventsState.kinds].join(",") });
-    if (eventsState.issues.size) q.set("issues", [...eventsState.issues].join(","));
-    if (before) q.set("before", before);
-    return api(`/api/events?${q}`);
-  };
-  const [first, , marker] = await Promise.all([query(), loadSupportIds(), api("/api/events/marker")]);
-  if (token !== eventsToken) return;
-  const active = first.watchlist.filter((w) => w.active);
-  cache.watched = new Set(active.map((w) => String(w.issue_number)));
-  // A remembered task that is no longer watched would leave the feed empty.
-  for (const issue of [...eventsState.issues]) if (!cache.watched.has(String(issue))) eventsState.issues.delete(issue);
-  const redraw = () => { saveFilters(); return showTimeline(false); };
-
-  // ---- summary tiles (refilled by the live refresh)
-  const summary = h("section", { class: "tl-summary", "aria-label": "Summary" });
-  const fillSummary = (active) => {
-  const lastSync = active.map((w) => w.last_synced_at).filter(Boolean).sort().pop();
-  const totalEvents = active.reduce((n, w) => n + w.events, 0);
-  const tile = (value, label, sub) => h("div", { class: "tl-tile" }, h("b", {}, value), h("span", {}, label), sub ? h("small", {}, sub) : null);
-  const errors = active.filter((w) => w.last_error);
-  // Hovering (or focusing) the count lists every watched task.
-  const watchedTile = tile(active.length, active.length === 1 ? "task watched" : "tasks watched");
-  if (active.length) {
-    watchedTile.classList.add("has-hover");
-    watchedTile.tabIndex = 0;
-    watchedTile.append(h("ul", { class: "tl-hover-list", "aria-label": "Watched tasks" }, [...active].sort((a, b) => Number(a.issue_number) - Number(b.issue_number)).map((w) => h("li", {},
-      h("strong", {}, `#${w.issue_number}`), " ", w.title || "", " ", openInTimeline(w.issue_number, w.url), supportTag(w.issue_number)))));
-  }
-  put(summary,
-    watchedTile,
-    tile(totalEvents, "events recorded"),
-    tile(lastSync ? clock(lastSync) : "—", "last synced", lastSync ? ago(lastSync) : "press Refresh"),
-    errors.length ? h("div", { class: "tl-tile bad" }, h("b", {}, "!"), h("span", {}, errors.map((w) => `#${w.issue_number}: ${w.last_error}`).join(" · "))) : null);
-  };
-  fillSummary(active);
-
-  // ---- filters
-  const kindFilters = h("div", { class: "tl-kinds", role: "group", "aria-label": "Event types" },
-    Object.entries(EVENT_KINDS).map(([key, k]) => h("button", { type: "button", class: `tl-kind ${key}`,
-      "aria-pressed": String(eventsState.kinds.has(key)),
-      title: key === "commit" ? "Commits linked to the task (hidden by default)" : null,
-      onclick: () => { if (eventsState.kinds.has(key)) eventsState.kinds.delete(key); else eventsState.kinds.add(key); redraw(); } },
-      svgIcon(k.icon, 14), k.label)));
-  const search = h("input", { type: "search", class: "tl-search", placeholder: "Search the loaded events…", "aria-label": "Search events", value: eventsState.q });
-  const chips = h("div", { class: "tl-chips", role: "group", "aria-label": "Filter by task" });
-  const byIssue = (list) => [...list].sort((a, b) => Number(a.issue_number) - Number(b.issue_number));
-  const fillChips = (active) => put(chips,
-    byIssue(active).map((w) => h("span", { class: "tl-chip", style: taskStyle(w.issue_number) },
-      h("button", { type: "button", class: "tl-chip-main", "aria-pressed": String(eventsState.issues.has(w.issue_number)),
-        title: `Add or remove #${w.issue_number} in the filter${w.title ? ` · ${w.title}` : ""}${w.last_synced_at ? ` (synced ${niceTime(w.last_synced_at)})` : ""}`,
-        onclick: () => {
-          if (eventsState.issues.has(w.issue_number)) eventsState.issues.delete(w.issue_number);
-          else eventsState.issues.add(w.issue_number);
-          redraw();
-        } },
-        h("i", { "aria-hidden": "true" }), h("b", {}, `#${w.issue_number}`), supportTag(w.issue_number), h("small", {}, w.events)))));
-  fillChips(active);
-
-  // Watchlist dialog: the only place a task is removed from the watchlist.
-  const watchlistButton = h("button", { type: "button", class: "btn ghost", onclick: () => openWatchlist(active, redraw) }, "Watchlist");
-
-  // ---- feed
-  const loaded = [];
-  const tasks = {};
-  let cursor = null;
-  const fresh = new Set(); // ids that just arrived live; they glow briefly
-  const feed = h("ol", { class: "tl-feed" });
-  const more = h("div", { class: "tl-footer" });
-  const empty = h("div", { class: "tl-empty" });
-  const render = () => {
-    const q = eventsState.q.trim().toLowerCase();
-    const rows = [];
-    let day = null, dayCount = 0, header = null;
-    const countFor = (date) => loaded.filter((e) => e.occurred_at.startsWith(date) && eventMatches(e, tasks, q)).length;
-    for (const e of loaded) {
-      if (!eventMatches(e, tasks, q)) continue;
-      const date = e.occurred_at.slice(0, 10);
-      if (date !== day) {
-        day = date;
-        rows.push(h("li", { class: "tl-day" }, h("h2", {}, niceDate(date), dayNote(date) ? h("em", {}, dayNote(date)) : null),
-          h("span", { class: "tl-count" }, `${countFor(date)} event${countFor(date) === 1 ? "" : "s"}`)));
-      }
-      const card = eventCard(e, tasks);
-      if (fresh.has(e.id)) card.classList.add("tl-live");
-      rows.push(card);
-    }
-    put(feed, rows);
-    const narrowed = [eventsState.issues.size ? `task ${[...eventsState.issues].map((i) => `#${i}`).join(", ")}` : null,
-      q ? `search “${eventsState.q.trim()}”` : null].filter(Boolean);
-    put(empty, rows.length ? null : h("p", { class: "note" },
-      narrowed.length ? `No events match your filters (${narrowed.join(" + ")}). ` : "No events match these filters. ",
-      narrowed.length ? h("button", { type: "button", class: "btn ghost small", onclick: () => {
-        eventsState.issues.clear();
-        eventsState.q = "";
-        search.value = "";
-        redraw();
-      } }, "Clear filters") : null));
-    put(more, cursor ? h("button", { type: "button", class: "btn ghost", onclick: async (ev) => {
-      ev.currentTarget.disabled = true;
-      try { add(await query(cursor)); } catch (error) { toast(error.message, true); }
-    } }, "Load older events") : (loaded.length ? h("p", { class: "note" }, "That's the whole history.") : null));
-  };
-  const add = (page) => { loaded.push(...page.events); Object.assign(tasks, page.tasks); cursor = page.next; render(); };
-  search.addEventListener("input", () => { eventsState.q = search.value; saveFilters(); render(); });
-  add(first);
-
-  // Live: merge events that arrived since the page was drawn, without losing scroll, filters or older pages.
-  const liveRefresh = async () => {
-    const page = await query();
-    if (token !== eventsToken) return;
-    const now = page.watchlist.filter((w) => w.active);
-    cache.watched = new Set(now.map((w) => String(w.issue_number)));
-    fillSummary(now);
-    fillChips(now);
-    const seen = new Set(loaded.map((e) => e.id));
-    const arrived = page.events.filter((e) => !seen.has(e.id));
-    if (!arrived.length) return;
-    for (const e of arrived) {
-      fresh.add(e.id);
-      setTimeout(() => fresh.delete(e.id), 8000);
-    }
-    const perTask = new Map();
-    for (const e of arrived) perTask.set(e.issue_number, (perTask.get(e.issue_number) || 0) + 1);
-    toast(`${plural(arrived.length, "new event")} added: ${[...perTask].map(([i, n]) => `#${i}${n > 1 ? ` ×${n}` : ""}`).join(", ")}`);
-    loaded.push(...arrived);
-    loaded.sort((a, b) => b.occurred_at.localeCompare(a.occurred_at) || b.id - a.id);
-    Object.assign(tasks, page.tasks);
-    render();
-  };
-
-  if (!active.length) {
-    put(view, h("div", { class: "tl-hero" },
-      h("div", { class: "tl-hero-star", "aria-hidden": "true" }, "★"),
-      h("h2", {}, "Nothing is being watched yet"),
-      h("p", {}, "Watch a task and every status change, comment, deadline edit and commit lands here, in time order, across all your tasks."),
-      h("a", { class: "btn", href: "#/task" }, "Pick tasks to watch")));
-    return;
-  }
-  put(view, h("div", { class: "tl-page" },
-    h("div", { class: "tl-head" }, summary, h("div", { class: "tl-controls" }, kindFilters, search, watchlistButton)),
-    chips, feed, empty, more));
-  if (view.isConnected) startLive(marker, liveRefresh);  // not for a page you already left
 }
 
 // ---- small shared helpers ------------------------------------------------------
@@ -2884,7 +2631,7 @@ async function showJira() {
       plainText(o.description) ? h("div", { class: "jd-desc" }, richText(o.description)) : h("p", { class: "note" }, "No description."));
   }
 
-  // History: the Timeline page's feed (same cards, same event filter), for this one task.
+  // History: this task's events as cards, with an event-type filter.
   function historyTab(o) {
     const kinds = Object.entries(EVENT_KINDS).filter(([key]) => key !== "created");
     const feed = h("ol", { class: "tl-feed" });
@@ -2898,7 +2645,7 @@ async function showJira() {
         const date = e.occurred_at.slice(0, 10);
         const head = date !== day ? h("li", { class: "tl-day" }, h("h2", {}, niceDate(date), dayNote(date) ? h("em", {}, dayNote(date)) : null)) : null;
         day = date;
-        return [head, eventCard(e, null)];
+        return [head, eventCard(e)];
       }) : h("li", { class: "note" }, "No events match these filters."));
     };
     const filters = h("div", { class: "tl-kinds", role: "group", "aria-label": "Event types" }, kinds.map(([key, k]) => h("button", {
@@ -5755,7 +5502,7 @@ const SOURCE_ICONS = {
     path: "M6 3v12M18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM18 9a9 9 0 0 1-9 9" },
 };
 const PAGE_SOURCES = {
-  today: ["live", "cache", "db", "git"], planner: ["live", "cache", "db", "git"], workflows: ["live", "cache", "db"], changes: ["db"], timeline: ["db"],
+  today: ["live", "cache", "db", "git"], planner: ["live", "cache", "db", "git"], workflows: ["live", "cache", "db"], changes: ["db"],
   coverage: ["db", "git"], releases: ["live", "db", "git"], task: ["live", "db", "git"], jira: ["live", "db"],
 };
 
@@ -5780,7 +5527,6 @@ const HELP_TOPIC_ICON = {
   planner: "M3 4h18v4H3zM3 12h8v8H3zM15 12h6v8h-6z",
   workflows: "M6 3v12M18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM18 9a9 9 0 0 1-9 9",
   changes: "M7 4 3 8l4 4M3 8h14M17 20l4-4-4-4M21 16H7",
-  timeline: "M12 2v20M12 6h7M12 12H5M12 18h7",
   coverage: "M9 11l3 3 8-8M3 12a9 9 0 1 0 9-9",
   task: "M9 11l3 3 8-8M20 12v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h9",
   jira: "M4 4h5v16H4zM10 4h5v10h-5zM16 4h4v6h-4z",
@@ -5913,7 +5659,6 @@ async function route(force) {
   const [, rawName = "today", arg] = (location.hash || "#/today").split("/");
   const name = rawName === "board" ? "planner" : rawName; // old #/board links keep working
   let label = "Today";
-  stopLive();
   clearTimeout(changesTimer);
   clearTimeout(flowListTimer);
   for (const tab of document.querySelectorAll(".tabs a")) {
@@ -5930,7 +5675,6 @@ async function route(force) {
   loading(`Loading ${title}…`);
   try {
     if (name === "changes") await showChanges(false, force);
-    else if (name === "timeline") await showTimeline(force);
     else if (name === "coverage") await showCoverage(force);
     else if (name === "releases") await showReleases(force);
     else if (name === "jira") await showJira();
@@ -5961,7 +5705,6 @@ document.getElementById("refresh").addEventListener("click", async () => {
   cache.workflows = null;
   cache.jiraMine = null;
   cache.jiraSupport = null;
-  cache.supportIds = null;
   await route(true);
   getPlanner().catch(() => {});
 });

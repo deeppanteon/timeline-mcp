@@ -1,11 +1,11 @@
 """
-Per-task event history for the Timeline page.
+Per-task event history of watched tasks.
 
 Timeline already keeps the full history of a task (status changes, comments,
 commits, deadline, hours, group, …) under `/api/task/{task_id}/timeline`, each
 event with a stable id, an author and a time. This module copies those events
-into the SQLite file the planner snapshots use (`<base>/database/timeline_task.db`)
-so one page can show them by time across tasks.
+into the SQLite file the planner snapshots use (`<base>/database/timeline_task.db`),
+where the workflows (signals, QA findings) and the Today page read them.
 
 Only the tasks on the watchlist are fetched, never every task. Tasks are put on
 the watchlist by hand, and only from the user's own open tasks. Syncing is
@@ -25,8 +25,6 @@ import requests
 
 import panteon_client as pc
 
-EVENT_KINDS = ("created", "comment", "status", "field", "commit")
-MAX_EVENTS_PAGE = 500
 SYNC_WORKERS = 4
 
 
@@ -301,66 +299,3 @@ def sync_watchlist(headers: Dict[str, str], base_dir: Optional[str] = None, issu
     finally:
         conn.close()
     return result
-
-
-# --------------------------------------------------------------------------- #
-# Reading
-# --------------------------------------------------------------------------- #
-def events_marker(base_dir: Optional[str] = None) -> Dict[str, int]:
-    """{"max_id", "count"} of the stored events: a local read, cheap enough for the Timeline page
-    to poll every couple of seconds and re-read the feed only when it changed."""
-    conn = pc._open_planner_db(base_dir, create=False)
-    if conn is None:
-        return {"max_id": 0, "count": 0}
-    try:
-        max_id, count = conn.execute("SELECT COALESCE(MAX(id), 0), COUNT(*) FROM task_events").fetchone()
-    finally:
-        conn.close()
-    return {"max_id": int(max_id), "count": int(count)}
-
-
-def list_events(base_dir: Optional[str] = None, issues: Optional[Iterable[Any]] = None,
-                kinds: Optional[Iterable[str]] = None, limit: int = 200,
-                before: Optional[str] = None) -> Dict[str, Any]:
-    """
-    Stored events across all tasks, newest first: {"events", "tasks", "next"}.
-    `issues` and `kinds` narrow it; `before` is the `next` cursor of the
-    previous page. `tasks` maps each issue shown to its title and URL.
-    """
-    kinds = [k for k in (kinds or []) if k in EVENT_KINDS]
-    issues = [_issue(i) for i in (issues or [])]
-    limit = max(1, min(int(limit), MAX_EVENTS_PAGE))
-    where, args = [], []
-    if issues:
-        where.append(f"issue_number IN ({','.join('?' * len(issues))})")
-        args += issues
-    if kinds:
-        where.append(f"kind IN ({','.join('?' * len(kinds))})")
-        args += kinds
-    if before:
-        cursor = re.fullmatch(r"(\d{4}-\d{2}-\d{2}T[\d:]{8})\|(-?\d+)", before)
-        if not cursor:
-            raise ValueError("Bad cursor.")
-        where.append("(occurred_at < ? OR (occurred_at = ? AND id < ?))")
-        args += [cursor.group(1), cursor.group(1), int(cursor.group(2))]
-    conn = pc._open_planner_db(base_dir, create=False)
-    if conn is None:
-        return {"events": [], "tasks": {}, "next": None}
-    try:
-        conn.row_factory = sqlite3.Row
-        rows = conn.execute(
-            "SELECT id, issue_number, occurred_at, kind, field_name, old_value, new_value, employee, photo, body, url "
-            "FROM task_events" + (" WHERE " + " AND ".join(where) if where else "")
-            + " ORDER BY occurred_at DESC, id DESC LIMIT ?", args + [limit + 1]).fetchall()
-        shown = {r["issue_number"] for r in rows[:limit]}
-        titles = {r["issue_number"]: r for r in conn.execute("SELECT issue_number, title, code FROM watchlist")}
-    finally:
-        conn.close()
-    page = rows[:limit]
-    events = [dict(r) for r in page]
-    return {
-        "events": events,
-        "tasks": {i: {"title": titles[i]["title"] if i in titles else "",
-                      "url": pc.task_url(i, titles[i]["code"]) if i in titles else None} for i in shown},
-        "next": f"{page[-1]['occurred_at']}|{page[-1]['id']}" if len(rows) > limit else None,
-    }

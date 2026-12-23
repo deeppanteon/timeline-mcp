@@ -747,3 +747,98 @@ class TestCoverageProgress:
         assert cache.error == "git failed" and cache.step is None
         assert [s["text"] for s in cache.steps()] == ["Starting", "Fetching duell-admin from GitHub"]
         assert all(s["seconds"] is not None and not s["running"] for s in cache.steps())
+
+
+class TestTodayContext:
+    def test_today_activity_flags_reply_after_me(self, tmp_path):
+        conn = pc._open_planner_db(str(tmp_path), create=True)
+        conn.executemany(
+            "INSERT INTO task_events (id, issue_number, occurred_at, kind, field_name, employee, body, raw) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (1, "100", "2026-12-20T09:00:00", "comment", "Comment Added", "Deep Panara", "Fixed now", "{}"),
+                (2, "100", "2026-12-20T10:00:00", "comment", "Comment Added", "Markus", "<p>Still <b>broken</b></p>", "{}"),
+                (3, "200", "2026-12-20T09:00:00", "comment", "Comment Added", "Markus", "Old question", "{}"),
+                (4, "200", "2026-12-20T10:00:00", "commit", "Commit Added", "Deep Panara", "TL #200 fix", "{}"),
+                (5, "200", "2026-12-20T11:00:00", "status", "Status", "Aashutosh", "", "{}"),
+            ],
+        )
+        conn.execute("UPDATE task_events SET old_value='Testing pending', new_value='QA in progress' WHERE id=5")
+        conn.commit()
+        conn.close()
+
+        act = dashboard.today_activity(str(tmp_path), me="Deep Panara")
+        assert act["100"]["last_comment"]["by"] == "Markus"
+        assert act["100"]["last_comment"]["body"] == "Still broken"
+        assert act["100"]["last_comment"]["after_me"] is True
+        assert act["200"]["last_comment"]["after_me"] is False
+        assert act["200"]["last_commit"]["by"] == "Deep Panara"
+        assert act["200"]["last_stage"] == {
+            "at": "2026-12-20T11:00:00", "by": "Aashutosh",
+            "from": "Testing pending", "to": "QA in progress",
+        }
+
+    def test_today_local_git_reads_branch_dirty_and_ahead(self, tmp_path):
+        admin = tmp_path / "duell-admin"
+        admin.mkdir()
+
+        def fake_runner(args, cwd, timeout):
+            cmd = tuple(args)
+            if cmd == ("git", "rev-parse", "--abbrev-ref", "HEAD"):
+                return 0, "5588-mega-api\n", ""
+            if cmd == ("git", "status", "--porcelain"):
+                return 0, " M foo.php\n?? bar.js\n", ""
+            if cmd == ("git", "rev-list", "--left-right", "--count", "@{u}...HEAD"):
+                return 0, "2\t3\n", ""
+            return 1, "", "unexpected"
+
+        rows = dashboard.today_local_git(str(admin), str(tmp_path / "missing-pos"), runner=fake_runner)
+        assert rows[0] == {
+            "repo": "duell-admin", "branch": "5588-mega-api", "detached": False,
+            "issue_id": "5588", "dirty": 2, "ahead": 3, "behind": 2,
+        }
+        assert rows[1] == {"repo": "duell-pos", "missing": True}
+
+    def test_today_context_endpoint(self, tmp_path):
+        client = TestClient(dashboard.create_app(
+            base_dir=str(tmp_path),
+            repo_dir=str(tmp_path / "no-admin"),
+            pos_dir=str(tmp_path / "no-pos"),
+            work_config=lambda: {"repos": {}, "me": "Deep Panara"},
+        ), base_url="http://localhost")
+        resp = client.get("/api/today/context")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["me"] == "Deep Panara"
+        assert body["activity"] == {}
+        assert body["release_dates"] == []
+        assert [c["repo"] for c in body["checkouts"]] == ["duell-admin", "duell-pos"]
+
+    def test_upcoming_release_dates_keeps_this_and_next_week_only(self, monkeypatch):
+        from datetime import date
+
+        def fake_fetch(pid, headers, code=None, tab=None, support=False, everyone=False):
+            if support:
+                return {"groups": [{"tasks": [{"issue_number": "901", "release": "22.12.2026"}]}]}
+            if tab == "Archive":
+                return {"groups": [{"tasks": [
+                    {"issue_number": "902", "release": "ASAP"},
+                    {"issue_number": "903", "release": "04.01.2027"},  # week after next — excluded
+                ]}]}
+            return {
+                "tabs": [{"name": "Priority"}, {"name": "Archive"}],
+                "groups": [{"tasks": [
+                    {"issue_number": "801", "release": "15.12.2026"},  # last week — excluded
+                    {"issue_number": "900", "release": "21.12.2026"},  # this week
+                    {"issue_number": "901", "release": "22.12.2026"},  # this week
+                    {"issue_number": "904", "release": "29.12.2026"},  # next week
+                ]}],
+            }
+
+        monkeypatch.setattr(pc, "fetch_project_tasks", fake_fetch)
+        out = dashboard.upcoming_release_dates({}, [{"id": 16, "code": "15033"}], today=date(2026, 12, 21))
+        assert out == [
+            {"date": "2026-12-21", "total": 1},
+            {"date": "2026-12-22", "total": 1},
+            {"date": "2026-12-29", "total": 1},
+        ]

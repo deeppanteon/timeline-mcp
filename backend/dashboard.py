@@ -13,6 +13,7 @@ Examples:
     python3 dashboard.py --user-id 135
 """
 import argparse
+import html
 import os
 import random
 import re
@@ -189,6 +190,185 @@ def _respond(call: Callable[[], Any]) -> JSONResponse:
         return JSONResponse({"error": f"Could not reach Panteon Timeline: {exc}"}, status_code=502)
 
 
+def _plain_snippet(text: Optional[str], limit: int = 220) -> str:
+    """Plain single-line preview of a Timeline comment body (HTML stripped, whitespace collapsed)."""
+    clean = html.unescape(re.sub(r"<[^>]+>", " ", str(text or "")))
+    clean = re.sub(r"\s+", " ", clean).strip()
+    if len(clean) <= limit:
+        return clean
+    return clean[:limit].rstrip() + "…"
+
+
+def today_local_git(
+    repo_dir: Optional[str] = None,
+    pos_dir: Optional[str] = None,
+    runner: Any = release_check._subprocess_runner,
+) -> List[Dict[str, Any]]:
+    """
+    Read-only snapshot of the currently checked-out branch, dirty file count, and
+    ahead/behind counts (relative to upstream) for duell-admin and duell-pos.
+    Never fetches or modifies either repository.
+    """
+    results: List[Dict[str, Any]] = []
+    targets = (
+        (release_check.ADMIN, repo_dir or release_check.default_repo_dir(release_check.ADMIN)),
+        (release_check.POS, pos_dir or release_check.default_repo_dir(release_check.POS)),
+    )
+    for name, path in targets:
+        if not path or not os.path.isdir(path):
+            results.append({"repo": name, "missing": True})
+            continue
+        try:
+            code, out, err = runner(("git", "rev-parse", "--abbrev-ref", "HEAD"), path, 5)
+            if code != 0:
+                results.append({"repo": name, "error": (err or out).strip()[:160] or "git failed"})
+                continue
+            raw_branch = out.strip()
+            branch = None if raw_branch == "HEAD" else raw_branch
+            issue_id = release_check.task_id_from_branch(branch) if branch else None
+
+            dirty = 0
+            code, out, _ = runner(("git", "status", "--porcelain"), path, 5)
+            if code == 0:
+                dirty = sum(1 for line in out.splitlines() if line.strip())
+
+            ahead = behind = None
+            if branch:
+                code, out, _ = runner(("git", "rev-list", "--left-right", "--count", "@{u}...HEAD"), path, 5)
+                if code == 0:
+                    parts = out.strip().split()
+                    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                        behind, ahead = int(parts[0]), int(parts[1])
+
+            results.append({
+                "repo": name,
+                "branch": branch,
+                "detached": branch is None,
+                "issue_id": issue_id,
+                "dirty": dirty,
+                "ahead": ahead,
+                "behind": behind,
+            })
+        except (OSError, release_check.ReleaseCheckError) as exc:
+            results.append({"repo": name, "error": str(exc)[:160]})
+    return results
+
+
+def today_activity(base_dir: Optional[str] = None, me: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
+    """
+    Latest watched comment, commit, and stage-change activity per issue from local
+    SQLite `task_events` (no Timeline calls, never creates the database). Sets
+    `after_me` when the newest comment is from someone else and arrived after your
+    own latest comment or commit.
+    """
+    conn = panteon_client._open_planner_db(base_dir, create=False)
+    if conn is None:
+        return {}
+    me_norm = (me or "").strip().lower()
+    out: Dict[str, Dict[str, Any]] = {}
+    try:
+        rows = conn.execute(
+            "SELECT id, issue_number, occurred_at, kind, employee, body, old_value, new_value "
+            "FROM task_events WHERE kind IN ('comment', 'commit', 'status') "
+            "ORDER BY occurred_at DESC, id DESC"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    last_me: Dict[str, tuple] = {}
+    for ev_id, issue, at, kind, employee, body, old_val, new_val in rows:
+        issue = str(issue)
+        emp = (employee or "").strip()
+        is_me = bool(me_norm) and emp.lower() == me_norm
+        entry = out.setdefault(issue, {"last_comment": None, "last_commit": None, "last_stage": None, "last_me_at": None})
+        if is_me and kind in ("comment", "commit") and issue not in last_me:
+            last_me[issue] = (at, ev_id)
+            entry["last_me_at"] = at
+        if kind == "comment" and entry["last_comment"] is None:
+            entry["last_comment"] = {
+                "id": ev_id,
+                "at": at,
+                "by": emp or "Unknown",
+                "body": _plain_snippet(body),
+                "is_me": is_me,
+                "after_me": False,
+            }
+        elif kind == "commit" and entry["last_commit"] is None:
+            entry["last_commit"] = {"at": at, "by": emp or "Unknown"}
+        elif kind == "status" and entry["last_stage"] is None and new_val:
+            entry["last_stage"] = {
+                "at": at,
+                "by": emp or "Unknown",
+                "from": (old_val or "").strip() or None,
+                "to": (new_val or "").strip(),
+            }
+
+    if me_norm:
+        for issue, entry in out.items():
+            lc = entry.get("last_comment")
+            if lc and not lc["is_me"]:
+                mine = last_me.get(issue)
+                lc["after_me"] = mine is None or (lc["at"], lc["id"]) > mine
+    return out
+
+
+RELEASE_DATES_CACHE_SECONDS = 600
+
+
+def upcoming_release_dates(
+    headers: Dict[str, str],
+    projects: List[Dict[str, Any]],
+    today: Optional[Any] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Scheduled production release dates from Timeline's Roadmap for this week and
+    next week (Monday of this week through Sunday of next week), across all open
+    tasks (including teammates' tasks) in the configured projects, so dates with
+    no task assigned to you still appear on Today.
+    Returns [{"date": "YYYY-MM-DD", "total": <unique task count>}] sorted soonest first.
+    """
+    from datetime import date as _date, timedelta as _timedelta
+
+    base = today or _date.today()
+    week_start = base - _timedelta(days=base.weekday())
+    week_end = week_start + _timedelta(days=13)
+    start_iso, end_iso = week_start.isoformat(), week_end.isoformat()
+    by_date: Dict[str, set] = {}
+    for proj in projects or []:
+        pid = proj.get("id")
+        if not pid:
+            continue
+        first = panteon_client.fetch_project_tasks(pid, headers, code=proj.get("code"), everyone=True)
+        pages = [first]
+        tabs = [t.get("name") for t in (first.get("tabs") or []) if t.get("name")]
+        for tab in tabs[1:]:
+            pages.append(panteon_client.fetch_project_tasks(pid, headers, code=proj.get("code"), tab=tab, everyone=True))
+        pages.append(panteon_client.fetch_project_tasks(pid, headers, code=proj.get("code"), support=True, everyone=True))
+        for page in pages:
+            for group in page.get("groups") or []:
+                for task in group.get("tasks") or []:
+                    iso = panteon_client._normalize_date(task.get("release") or "")
+                    if iso and re.fullmatch(r"\d{4}-\d{2}-\d{2}", iso) and start_iso <= iso <= end_iso:
+                        by_date.setdefault(iso, set()).add(str(task.get("issue_number")))
+    return [{"date": d, "total": len(ids)} for d, ids in sorted(by_date.items())]
+
+
+def build_today_context(
+    base_dir: Optional[str] = None,
+    repo_dir: Optional[str] = None,
+    pos_dir: Optional[str] = None,
+    me: Optional[str] = None,
+    runner: Any = release_check._subprocess_runner,
+    release_dates: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    return {
+        "checkouts": today_local_git(repo_dir, pos_dir, runner=runner),
+        "activity": today_activity(base_dir, me=me),
+        "me": (me or "").strip() or None,
+        "release_dates": release_dates if release_dates is not None else [],
+    }
+
+
 def create_app(
     user_id: Optional[Any] = None,
     base_dir: Optional[str] = None,
@@ -228,6 +408,7 @@ def create_app(
     planners = planner_cache or PlannerCache()
     coverage = coverage_cache or CoverageCache()
     releases = releases_cache or ReportCache()
+    rel_dates_cache: Dict[str, Any] = {"data": None, "at": 0.0, "lock": threading.Lock()}
     image_dir = Path(panteon_client.planner_db_path(base_dir)).parent / "images"
 
     def headers():
@@ -881,6 +1062,32 @@ def create_app(
         return _respond(lambda: {"card": jira_board.move_card(request.path_params["issue"], body.get("status"), base_dir,
                                                                 pr_created=body.get("pr_created"), **place)})
 
+    def api_today_context(request: Request):
+        def load():
+            cfg = work_config()
+            me = cfg.get("me")
+            runner = pr_runner or release_check._subprocess_runner
+            dates: List[Dict[str, Any]] = []
+            projects = [{"id": r["id"], "code": code} for code, r in (cfg.get("repos") or {}).items() if r.get("id")]
+            if projects:
+                now_mono = time.monotonic()
+                force = request.query_params.get("refresh") in ("1", "true")
+                with rel_dates_cache["lock"]:
+                    cached = rel_dates_cache["data"]
+                    fresh = cached is not None and (now_mono - rel_dates_cache["at"] < RELEASE_DATES_CACHE_SECONDS)
+                if fresh and not force:
+                    dates = cached
+                else:
+                    try:
+                        dates = upcoming_release_dates(headers(), projects)
+                        with rel_dates_cache["lock"]:
+                            rel_dates_cache["data"] = dates
+                            rel_dates_cache["at"] = now_mono
+                    except (PermissionError, LookupError, requests.RequestException):
+                        dates = cached or []
+            return build_today_context(base_dir, repo_dir=repo_dir, pos_dir=pos_dir, me=me, runner=runner, release_dates=dates)
+        return _respond(load)
+
     def api_jira_remove(request: Request):
         denied = guarded(request)
         if denied:
@@ -889,6 +1096,7 @@ def create_app(
 
     routes = [
         Route("/", index),
+        Route("/api/today/context", api_today_context),
         Route("/api/jira/board", api_jira_board),
         Route("/api/jira/task/{issue}", api_jira_task),
         Route("/api/jira/my-tasks", api_jira_my_tasks),

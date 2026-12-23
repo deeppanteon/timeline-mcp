@@ -570,12 +570,14 @@ class TestPrGuard:
 # ---- draft and create a PR ----------------------------------------------
 def pr_runner(calls, branches=("5000-fix",), open_prs=None, other_prs=None, log="Fix the thing\nFix the thing\nAdd a test\n", ai=None,
               names="", env_diff="", entity_diffs=None, own=None, fork="f0rk", released=None, picked=(), holders=None,
-              labels=("bug", "PROD", "QA", "STAG"), pr_view=None):
+              labels=("bug", "PROD", "QA", "STAG"), pr_view=None, files=None, base_prs=None):
     """
     `log` is the subjects in origin/<base>..origin/<head> (shas c0, c1, …); `own` the ones on the branch's own line
     (default: all); `released` the shas on a stage branch, {"<repo>:origin/<branch>": [sha, …]}; `picked` the shas
     `git cherry` finds a copy of upstream; `holders` the branches holding a sha, {sha: [branch, …]}; `labels` the
-    repository's labels (None: `gh label list` fails).
+    repository's labels (None: `gh label list` fails); `files` what `git show <ref>:<path>` gives, {path: text}
+    (any other path fails); `base_prs` the PRs `gh pr list` gives for one base, {(base, state): [pr, …]}, before
+    `open_prs` / `other_prs`.
     """
     ai = ai or {}
     shas = [(f"c{i}", subject) for i, subject in enumerate(log.splitlines())]
@@ -622,8 +624,13 @@ def pr_runner(calls, branches=("5000-fix",), open_prs=None, other_prs=None, log=
             if labels is None:
                 return 1, "", "HTTP 502"
             return 0, json.dumps([{"name": name} for name in labels]), ""
+        if args[:2] == ("git", "show"):
+            path = args[2].split(":", 1)[1]
+            return (0, (files or {})[path], "") if path in (files or {}) else (128, "", f"fatal: path '{path}' does not exist")
         if args[:3] == ("gh", "pr", "list"):
             state = args[args.index("--state") + 1]
+            if base_prs and (args[args.index("--base") + 1], state) in base_prs:
+                return 0, json.dumps(base_prs[(args[args.index("--base") + 1], state)]), ""
             if state == "open" and "body" not in args[-3]:
                 return 0, json.dumps(open_prs or []), ""
             return 0, json.dumps((other_prs or {}).get(state, [])), ""
@@ -639,12 +646,26 @@ def pr_runner(calls, branches=("5000-fix",), open_prs=None, other_prs=None, log=
 class TestDuellPos:
     BODY = "- #5000 - x\n  - y\n"
 
-    def test_draft_reads_commits_but_no_env_or_entity_analysis(self, pos):
+    # duell-pos maps the same databases with annotations, from its bundles' Entity folders.
+    NAMES = "\n".join(["M\tsrc/ClientBundle/Entity/Card.php", "A\tsrc/AdminBundle/Entity/Gadget.php",
+                       "M\tshared/src/Entity/Client/Orders.php", "M\tsrc/ClientBundle/Controller/CardController.php"])
+    DIFFS = {
+        "src/ClientBundle/Entity/Card.php": '@@ -30,2 +30,5 @@ class Card\n+    /**\n+     * @ORM\\Column(name="card_note", type="string", length=64, nullable=true)\n+     */\n+    private $cardNote;\n',
+        "src/AdminBundle/Entity/Gadget.php": '@@ -0,0 +1,9 @@\n+/**\n+ * @ORM\\Table(\n+ *     name="gadgets",\n+ *     options={"charset"="utf8"}\n+ * )\n+ */\n+class Gadget\n+{\n+    public function name() { return "x"; }\n',
+    }
+    CARD = '<?php\n/**\n * @ORM\\Table(name="card", options={"collate"="utf8_general_ci"})\n * @ORM\\Entity\n */\nclass Card {}\n'
+
+    def pos_runner(self, calls, **kwargs):
+        return pr_runner(calls, names=self.NAMES, entity_diffs=self.DIFFS, files={"src/ClientBundle/Entity/Card.php": self.CARD}, **kwargs)
+
+    def test_draft_checks_the_pos_entities(self, pos):
         calls = []
-        draft = rc.draft_pr(pos, "5000", "qa-release", "Fix", runner=pr_runner(calls), repo_name=rc.POS)
+        draft = rc.draft_pr(pos, "5000", "qa-release", "Fix", runner=self.pos_runner(calls), repo_name=rc.POS)
         assert draft["repo"] == rc.POS and draft["title"] == "QA: #5000 Fix" and draft["source"] == "commits"
-        assert draft["analysis"] is None
-        assert not any(c[:2] == ("git", "diff") for c in calls)  # .env.dist and shared/src/Entity are duell-admin's
+        assert draft["analysis"]["entities"] == [  # duell-admin's folder and the controller are not duell-pos entities
+            {"path": "src/ClientBundle/Entity/Card.php", "db": "Client DB", "status": "M", "table": "card"},
+            {"path": "src/AdminBundle/Entity/Gadget.php", "db": "Admin DB", "status": "A", "table": "gadgets"}]
+        assert ("git", "show", "origin/5000-fix:src/ClientBundle/Entity/Card.php") in calls  # the table is at the top
         assert all("duell-admin" not in " ".join(c) for c in calls if c[0] == "gh")
 
     def test_pos_bases_are_qa_release_and_prod_release(self, pos):
@@ -666,10 +687,17 @@ class TestDuellPos:
         with pytest.raises(rc.ReleaseCheckError, match="not a duell-pos checkout"):
             rc.create_pr(repo, "5000", "qa-release", "5000-fix", "QA: #5000 x", self.BODY, runner=pr_runner([]), repo_name=rc.POS)
 
-    def test_ai_description_has_no_sql_part_for_pos(self, pos):
+    def test_ai_description_writes_sql_for_pos(self, pos):
         calls = []
-        result = rc.ai_pr_body(pos, "5000", "qa-release", "5000-fix", "Fix", runner=pr_runner(calls), repo_name=rc.POS)
-        assert result["sql"] == 0 and not any(c[:2] == ("git", "diff") for c in calls)
+        out = ("- #5000 - Fix\n  - Cards can have a note\n---SQL---\nCLIENT: ALTER TABLE card ADD card_note VARCHAR(64) DEFAULT NULL\n"
+               "ADMIN: CREATE TABLE gadgets (id INT NOT NULL, PRIMARY KEY(id))\n")
+        result = rc.ai_pr_body(pos, "5000", "qa-release", "5000-fix", "Fix", runner=self.pos_runner(calls, ai={"out": out}), repo_name=rc.POS)
+        assert result["sql"] == 2 and result["warnings"] == []
+        assert "- SQL changes (Client DB)" in result["body"] and "  - CREATE TABLE gadgets (id INT NOT NULL, PRIMARY KEY(id))" in result["body"]
+        prompt = [c for c in calls if c[0].endswith("claude")][0][2]
+        assert "=== src/ClientBundle/Entity/Card.php (Client DB, changed, table card) ===" in prompt
+        assert "=== src/AdminBundle/Entity/Gadget.php (Admin DB, new file, mapping only, table gadgets) ===" in prompt
+        assert "function name" not in prompt and "class Gadget" in prompt  # a new entity goes as its mapping only
 
 
 class TestDraftAndCreate:
@@ -875,7 +903,21 @@ def test_pr_status_returns_normalized_state_and_validates(repo):
         "repo": rc.ADMIN, "base": "qa-release", "number": 973, "state": "open",
         "url": "https://github.com/Panteon-norway/duell-admin/pull/973", "head": "5000-fix",
         "issue": "5000", "merged_at": None,
+        "health": {"draft": False, "conflict": False, "review": None, "checks": None},
     }
+    assert rc._pr_health({
+        "isDraft": True,
+        "mergeable": "CONFLICTING",
+        "reviewDecision": "APPROVED",
+        "statusCheckRollup": [
+            {"name": "security/snyk", "description": "You have used your limit of private tests", "conclusion": "FAILURE"},
+            {"name": "build", "conclusion": "SUCCESS"},
+        ],
+    }) == {"draft": True, "conflict": True, "review": "approved", "checks": "passing"}
+    assert rc._pr_health({
+        "reviewDecision": "CHANGES_REQUESTED",
+        "statusCheckRollup": [{"name": "tests", "conclusion": "FAILURE"}],
+    }) == {"draft": False, "conflict": False, "review": "changes_requested", "checks": "failed"}
     assert any(c[:4] == ("gh", "pr", "view", "973") for c in calls)
 
     merged_view = {
@@ -1154,6 +1196,8 @@ ENTITY_DIFFS = {
     "shared/src/Entity/Client/Product.php": "diff --git a/p b/p\nold mode 100755\nnew mode 100644\n",  # permissions only
     "shared/src/Entity/Admin/Gadget.php": "@@ -0,0 +1,5 @@\n+#[ORM\\Entity]\n+class Gadget {}\n",
 }
+# The changed entity at the head: its table is declared far above the changed column.
+ENTITY_FILES = {"shared/src/Entity/Client/Orders.php": "<?php\n#[ORM\\Table(\n    name: 'orders',\n    options: ['charset' => 'utf8'],\n)]\nclass Orders {}\n"}
 
 
 class TestBranchChanges:
@@ -1163,13 +1207,15 @@ class TestBranchChanges:
 
     def test_branch_changes_finds_env_and_mapping_changes_only(self, repo):
         calls = []
-        runner = pr_runner(calls, names=NAMES, env_diff=ENV_DIFF, entity_diffs=ENTITY_DIFFS)
+        runner = pr_runner(calls, names=NAMES, env_diff=ENV_DIFF, entity_diffs=ENTITY_DIFFS, files=ENTITY_FILES)
         changes = rc.branch_changes(rc.open_repo(repo, runner), "master", "5000-fix")
         assert changes["env"]["files"] == [".env.dist"] and changes["env"]["added"] == ["ZENDESK_API_EMAIL", "ZENDESK_API_URL"]
-        assert [(e["path"], e["db"], e["status"]) for e in changes["entities"]] == [
-            ("shared/src/Entity/Client/Orders.php", "Client DB", "M"),
-            ("shared/src/Entity/Admin/Gadget.php", "Admin DB", "A")]  # Product.php: mode change only; controller: not an entity
+        assert [(e["path"], e["db"], e["status"], e["table"]) for e in changes["entities"]] == [
+            ("shared/src/Entity/Client/Orders.php", "Client DB", "M", "orders"),  # read from the whole file at the head
+            ("shared/src/Entity/Admin/Gadget.php", "Admin DB", "A", None)]  # Product.php: mode change only; controller: not an entity
         assert ("git", "diff", "--name-status", "--no-renames", "origin/master...origin/5000-fix") in calls
+        assert ("git", "show", "origin/5000-fix:shared/src/Entity/Client/Orders.php") in calls
+        assert not any(c[:2] == ("git", "show") and "Gadget" in c[2] for c in calls)  # a new file's table is in its diff
         assert not any("Controller" in " ".join(c) for c in calls)  # no other file's diff is read
 
     def test_branch_changes_start_at_the_fork_point(self, repo):
@@ -1183,11 +1229,60 @@ class TestBranchChanges:
         rc.branch_changes(rc.open_repo(repo, pr_runner(calls, fork="t1p")), "qa-release", "5000-fix", ["qa-release", "master"])
         assert ("git", "diff", "--name-status", "--no-renames", "origin/qa-release...origin/5000-fix") in calls
 
+    def test_entity_table(self):
+        assert rc.entity_table("#[ORM\\Table(name: 'currency_settings')]\nclass CurrencySettings") == "currency_settings"
+        assert rc.entity_table("#[ORM\\Table(\n    name: 'ingredient',\n    options: ['collate' => 'utf8'],\n)]") == "ingredient"
+        assert rc.entity_table(' * @ORM\\Table(\n *     name="event_option",\n *     options={"charset"="utf8"},') == "event_option"
+        assert rc.entity_table(' * @ORM\\Table(indexes={@ORM\\Index(name="idx_a", columns={"a"})}, name="card")') == "card"
+        assert rc.entity_table("#[ORM\\Table('objects')]") == "objects"
+        assert rc.entity_table("#[ORM\\Entity]\nclass Gadget {}") is None and rc.entity_table("") is None
+
+    def test_mapping_only_keeps_the_mapping_of_a_new_entity(self):
+        diff = "\n".join([
+            "@@ -0,0 +1,30 @@", "+<?php", "+use Doctrine\\ORM\\Mapping as ORM;", "+use App\\Thing;",
+            "+#[ORM\\Table(", "+    name: 'gadgets',", "+    options: ['charset' => 'utf8'],", "+)]", "+final class Gadget",
+            "+{", "+    /** The name. */", "+    #[ORM\\Column(name: 'name', type: Types::STRING, length: 50)]",
+            "+    private string $name = '';", "+    private $plain;", "+    public function getName(): string",
+            "+    {", "+        return $this->name;", "+    }", "+}"])
+        assert rc.mapping_only(diff).splitlines() == [
+            "+use Doctrine\\ORM\\Mapping as ORM;", "+#[ORM\\Table(", "+    name: 'gadgets',", "+    options: ['charset' => 'utf8'],",
+            "+)]", "+final class Gadget", "+    #[ORM\\Column(name: 'name', type: Types::STRING, length: 50)]",
+            "+    private string $name = '';", "+    private $plain;"]
+
+    def test_entity_prompt_marks_and_reports_what_is_cut_or_left_out(self, monkeypatch):
+        monkeypatch.setattr(rc, "ENTITY_DIFF_FILE_CHARS", 60)
+        monkeypatch.setattr(rc, "ENTITY_DIFF_CHARS", 250)  # the cut marker counts too
+        line = "+    #[ORM\\Column(name: 'a', type: 'string')]\n"  # 46 characters
+        entities = [
+            {"path": "shared/src/Entity/Client/Small.php", "db": "Client DB", "status": "M", "table": "small", "diff": line},
+            {"path": "shared/src/Entity/Client/Long.php", "db": "Client DB", "status": "A", "table": None, "diff": line * 3},
+            {"path": "shared/src/Entity/Admin/Over.php", "db": "Admin DB", "status": "M", "table": "over", "diff": line * 2}]
+        text, warnings = rc._entity_prompt(entities)
+        assert "=== shared/src/Entity/Client/Small.php (Client DB, changed, table small) ===\n" + line in text
+        assert "(Client DB, new file, mapping only, no ORM\\Table, so Doctrine's default table name Long) ===\n" + line + "(diff cut here: 92 more" in text
+        assert "=== shared/src/Entity/Admin/Over.php (Admin DB): diff left out, too large; write nothing for it ===" in text
+        assert [w.split(" ")[0] for w in warnings] == ["Long.php's", "Over.php"]
+        assert "cut, so its SQL may be incomplete" in warnings[0] and "write its SQL yourself" in warnings[1]
+
     def test_sql_part_parsing(self):
         text = "CLIENT: ALTER TABLE orders ADD one_pager_type VARCHAR(50) DEFAULT NULL;\nADMIN: create table gadget (id INT)\n" \
                "client: drop table x\nCLIENT: SELECT 1\nsome chatter\nCLIENT: ALTER TABLE orders ADD one_pager_type VARCHAR(50) DEFAULT NULL\n"
         assert rc.parse_ai_sql(text) == {"CLIENT": ["ALTER TABLE orders ADD one_pager_type VARCHAR(50) DEFAULT NULL", "drop table x"],
                                          "ADMIN": ["create table gadget (id INT)"]}
+        assert rc.split_ai_sql(text)[1] == ["CLIENT: SELECT 1", "some chatter"]
+
+    def test_sql_over_several_lines_is_joined_and_nothing_is_lost_silently(self, monkeypatch):
+        text = ("```sql\nCLIENT: CREATE TABLE payout (\n  id INT NOT NULL,\n  amount DECIMAL(10,2) DEFAULT NULL,\n  PRIMARY KEY(id)\n);\n```\n"
+                "ADMIN: ALTER TABLE client ADD is_migrated TINYINT(1) DEFAULT 0 NOT NULL\n"
+                "CLIENT: CREATE TABLE broken (\n  id INT NOT NULL,\n")
+        found, skipped = rc.split_ai_sql(text)
+        assert found == {"CLIENT": ["CREATE TABLE payout ( id INT NOT NULL, amount DECIMAL(10,2) DEFAULT NULL, PRIMARY KEY(id) )"],
+                         "ADMIN": ["ALTER TABLE client ADD is_migrated TINYINT(1) DEFAULT 0 NOT NULL"]}
+        assert skipped == ["CLIENT: CREATE TABLE broken ( id INT NOT NULL,"]  # never closed: the answer was cut off
+        wide = "CLIENT: CREATE TABLE wide (" + ", ".join(f"column_{i} VARCHAR(255) DEFAULT NULL" for i in range(60)) + ")"
+        assert len(wide) > 2000 and rc.split_ai_sql(wide)[0]["CLIENT"] == [wide[len("CLIENT: "):]]  # the old cap was 1000
+        monkeypatch.setattr(rc, "SQL_MAX_CHARS", 100)
+        assert rc.split_ai_sql(wide) == ({"CLIENT": [], "ADMIN": []}, [wide])
 
     def test_draft_adds_env_variables_with_empty_values(self, repo):
         draft = rc.draft_pr(repo, "5000", "master", "Fix", runner=pr_runner([], names=NAMES, env_diff=ENV_DIFF, entity_diffs=ENTITY_DIFFS))
@@ -1197,11 +1292,81 @@ class TestBranchChanges:
             "  - ZENDESK_API_EMAIL=", "  - ZENDESK_API_URL=", "  - APP_LOCALE=", "  - OLD_FLAG (removed)"]
         assert [e["path"] for e in draft["analysis"]["entities"]] == ["shared/src/Entity/Client/Orders.php", "shared/src/Entity/Admin/Gadget.php"]
         assert "ZENDESK" not in str(rc.release_entry(draft["body"], "5000"))  # outside the release-note entry
+        assert draft["notes_from"] == []
 
     def test_draft_from_an_earlier_pr_keeps_its_reviewed_text(self, repo):
         other = {"merged": [{"number": 9, "title": "QA: 5000", "headRefName": "5000-fix", "body": "- #5000 - T\n  - Changed the report\n"}]}
         draft = rc.draft_pr(repo, "5000", "master", "Fix", runner=pr_runner([], other_prs=other, names=NAMES, env_diff=ENV_DIFF))
-        assert "ZENDESK" not in draft["body"] and draft["analysis"]["env"]["added"]  # reported, not appended
+        assert rc.release_entry(draft["body"], "5000")["bullets"] == [(1, "Changed the report")]
+        assert "  - ZENDESK_API_EMAIL=" in draft["body"] and draft["notes_from"] == []  # the QA PR had no notes to carry
+
+
+class TestBeforeReleaseNotes:
+    """A PROD PR needs the SQL and environment variables its QA PRs listed after their release-note entry."""
+    DESK = ("- #5000 - T\n  - Changed the report\n\n---\n\n**Before release (not part of the release note)**\n\n"
+            "- Environment variables (.env.dist), set before release\n  - ZENDESK_API_EMAIL=me@x.no\n"
+            "- SQL changes (Client DB)\n  - ALTER TABLE orders ADD one_pager_type VARCHAR(50) DEFAULT NULL\n")
+    BY_HAND = ("- #5000 - T\n  - Fixed it\n\n# DB Changes\n\n## Admin\nCREATE TABLE gadget (\n    id INT NOT NULL\n);\n\n"
+               "- #5001 - Another ticket\n  - Not ours\n")
+
+    def test_before_release_reads_what_follows_the_entry(self):
+        assert rc.before_release(self.DESK, "5000") == [
+            "- Environment variables (.env.dist), set before release", "  - ZENDESK_API_EMAIL=me@x.no",
+            "- SQL changes (Client DB)", "  - ALTER TABLE orders ADD one_pager_type VARCHAR(50) DEFAULT NULL"]
+        assert rc.before_release(self.BY_HAND, "5000") == [  # stops at the next ticket's entry
+            "# DB Changes", "", "## Admin", "CREATE TABLE gadget (", "    id INT NOT NULL", ");"]
+        assert rc.before_release("- #5000 - T\n  - Only the entry\n", "5000") == []
+        assert rc.before_release(self.DESK, "5999") == []
+
+    def test_carried_notes_join_the_qa_prs_oldest_first(self):
+        repeat = {"number": 12, "body": self.DESK}  # a later QA round repeating the same notes adds nothing
+        round2 = {"number": 15, "body": "- #5000 - T\n  - More\n\n- SQL changes (Client DB)\n  - ALTER TABLE orders ADD paid TINYINT(1) DEFAULT 0\n"}
+        assert rc.carried_notes([{"number": 9, "body": self.DESK}, repeat], "5000") == (rc.before_release(self.DESK, "5000"), [9])
+        notes, numbers = rc.carried_notes([round2, {"number": 9, "body": self.DESK}, repeat], "5000")
+        assert numbers == [9, 15]
+        assert notes[:2] == ["From PR #9:", ""] and notes[notes.index("From PR #15:") - 1] == ""
+        assert notes[-1] == "  - ALTER TABLE orders ADD paid TINYINT(1) DEFAULT 0"
+        assert rc.carried_notes([{"number": 3, "body": "- #5000 - T\n  - x\n"}], "5000") == ([], [])
+
+    def prod_draft(self, repo, qa_prs, base_prs=None, **kwargs):
+        runner = pr_runner([], names=NAMES, env_diff=ENV_DIFF, entity_diffs=ENTITY_DIFFS, files=ENTITY_FILES,
+                           base_prs={("qa-release", "merged"): qa_prs, ("qa-release", "open"): [], **(base_prs or {})}, **kwargs)
+        return rc.draft_pr(repo, "5000", "master", "Fix", runner=runner)
+
+    def test_prod_draft_carries_the_qa_notes(self, repo):
+        draft = self.prod_draft(repo, [{"number": 9, "title": "QA: #5000 T", "headRefName": "5000-fix", "body": self.DESK}])
+        lines = draft["body"].splitlines()
+        assert lines[:2] == ["- #5000 - Fix", "  - Changed the report"] and draft["source"] == "PR #9"
+        assert lines[lines.index("**Before release (not part of the release note)**") + 2:] == [
+            "- Environment variables (.env.dist), set before release", "  - ZENDESK_API_EMAIL=me@x.no",
+            "- SQL changes (Client DB)", "  - ALTER TABLE orders ADD one_pager_type VARCHAR(50) DEFAULT NULL",
+            "",  # then the variables the QA PR didn't name yet
+            "- Environment variables (.env.dist), set before release",
+            "  - ZENDESK_API_URL=", "  - APP_LOCALE=", "  - OLD_FLAG (removed)"]
+        assert draft["notes_from"] == [9] and rc.release_entry(draft["body"], "5000")["bullets"] == [(1, "Changed the report")]
+        # Orders has its SQL in the notes; the new Gadget entity has none.
+        assert len(draft["warnings"]) == 1 and "PR #9 have no SQL naming Gadget.php (Gadget, Admin DB)" in draft["warnings"][0]
+
+    def test_qa_draft_carries_nothing(self, repo):
+        runner = pr_runner([], names=NAMES, env_diff=ENV_DIFF, base_prs={
+            ("master", "merged"): [{"number": 9, "title": "PROD: #5000 T", "headRefName": "5000-fix", "body": self.DESK}]})
+        draft = rc.draft_pr(repo, "5000", "qa-release", "Fix", runner=runner)
+        assert draft["notes_from"] == [] and "me@x.no" not in draft["body"] and "ALTER TABLE" not in draft["body"]
+
+    def test_qa_prs_already_released_with_an_earlier_prod_pr_are_left_out(self, repo):
+        old = {"number": 4, "title": "QA: #5000 T", "headRefName": "5000-fix", "mergedAt": "2026-03-01T10:00:00Z",
+               "body": "- #5000 - T\n  - First\n\n- SQL changes (Client DB)\n  - ALTER TABLE orders ADD old_column INT\n"}
+        new = {"number": 9, "title": "QA: #5000 T", "headRefName": "5000-fix", "mergedAt": "2026-12-01T10:00:00Z", "body": self.DESK}
+        shipped = {("master", "merged"): [{"number": 5, "title": "PROD: #5000 T", "headRefName": "5000-fix", "mergedAt": "2026-03-05T10:00:00Z"}]}
+        draft = self.prod_draft(repo, [new, old], base_prs=shipped)
+        assert draft["notes_from"] == [9] and "old_column" not in draft["body"] and "one_pager_type" in draft["body"]
+        assert self.prod_draft(repo, [new, old])["notes_from"] == [4, 9]  # never released: both rounds count
+
+    def test_ai_on_a_prod_pr_says_the_qa_notes_are_replaced(self, repo):
+        runner = pr_runner([], names=NAMES, env_diff=ENV_DIFF, entity_diffs=ENTITY_DIFFS, files=ENTITY_FILES, ai={"out": TestAiSql.SQL_OUT},
+                           base_prs={("qa-release", "merged"): [{"number": 9, "title": "QA: #5000 T", "headRefName": "5000-fix", "body": self.DESK}]})
+        result = rc.ai_pr_body(repo, "5000", "master", "5000-fix", "Fix the thing", runner=runner)
+        assert len(result["warnings"]) == 1 and result["warnings"][0].startswith("PR #9 had Before release notes")
 
 
 class TestAiSql:
@@ -1210,7 +1375,8 @@ class TestAiSql:
                "ADMIN: CREATE TABLE gadget (id INT AUTO_INCREMENT NOT NULL, PRIMARY KEY(id))\n")
 
     def run_ai(self, repo, out, calls=None, **kwargs):
-        runner = pr_runner(calls if calls is not None else [], names=NAMES, env_diff=ENV_DIFF, entity_diffs=ENTITY_DIFFS, ai={"out": out}, **kwargs)
+        runner = pr_runner(calls if calls is not None else [], names=NAMES, env_diff=ENV_DIFF, entity_diffs=ENTITY_DIFFS,
+                           files=ENTITY_FILES, ai={"out": out}, **kwargs)
         return rc.ai_pr_body(repo, "5000", "master", "5000-fix", "Fix the thing", runner=runner)
 
     def test_body_gets_env_variables_and_sql_sections(self, repo):
@@ -1225,16 +1391,30 @@ class TestAiSql:
             "- SQL changes (Admin DB)", "  - CREATE TABLE gadget (id INT AUTO_INCREMENT NOT NULL, PRIMARY KEY(id))"]
         assert result["sql"] == 2 and result["warnings"] == []
         prompt = [c for c in calls if c[0].endswith("claude")][0][2]
-        assert "one_pager_type" in prompt and "=== shared/src/Entity/Client/Orders.php (Client DB, changed) ===" in prompt
-        assert "(Admin DB, new file)" in prompt and "OrderController" not in prompt and "ZENDESK" not in prompt  # env is read locally
+        assert "one_pager_type" in prompt and "=== shared/src/Entity/Client/Orders.php (Client DB, changed, table orders) ===" in prompt
+        assert "(Admin DB, new file, mapping only, no ORM\\Table, so Doctrine's default table name Gadget)" in prompt
+        assert "OrderController" not in prompt and "ZENDESK" not in prompt  # env is read locally
+        assert "use exactly that name, never one made from the class name" in prompt
         entry = rc.release_entry(result["body"], "5000")
         assert entry["indent_ok"] is True and entry["bullets"] == [(1, "Added the one pager type to orders")]  # nothing technical inside
 
     def test_none_and_missing_sql(self, repo):
         none = self.run_ai(repo, "- #5000 - T\n  - Did it\n---SQL---\nNONE\n")
-        assert "SQL changes" not in none["body"] and none["warnings"] == []
+        assert "SQL changes" not in none["body"]
+        assert none["warnings"] == ["No SQL names the table of Orders.php (orders, Client DB), Gadget.php (Gadget, Admin DB): "
+                                    "check whether their changes need any."]
         missing = self.run_ai(repo, "- #5000 - T\n  - Did it\n")
-        assert "SQL changes" not in missing["body"] and "wrote no SQL" in missing["warnings"][0]
+        assert "SQL changes" not in missing["body"] and missing["warnings"] == [
+            "Entity files changed, but the AI wrote no SQL for them. Check the entity changes yourself."]
+
+    def test_missing_table_and_lost_lines_are_warnings(self, repo):
+        out = ("- #5000 - T\n  - Did it\n---SQL---\nCLIENT: ALTER TABLE online_payment_settings ADD x INT\n"  # the wrong table
+               "ADMIN: CREATE TABLE gadget (\n  id INT NOT NULL,\n")  # cut off
+        result = self.run_ai(repo, out)
+        assert result["sql"] == 1 and "ALTER TABLE online_payment_settings ADD x INT" in result["body"]
+        assert result["warnings"] == [
+            "No SQL names the table of Orders.php (orders, Client DB), Gadget.php (Gadget, Admin DB): check whether their changes need any.",
+            "1 line of the AI's SQL left out, not a complete CLIENT:/ADMIN: statement: ADMIN: CREATE TABLE gadget ( id INT NOT NULL, Check the SQL."]
 
     def test_no_entity_changes_means_no_sql_prompt(self, repo):
         calls = []
@@ -1254,7 +1434,7 @@ class TestAiSql:
 
 def test_pr_endpoints_pick_the_repository(pr_client):
     ok = pr_client.get("/api/pr/draft", params={"issue": "5000", "base": "qa-release", "title": "T", "repo": "duell-pos"})
-    assert ok.status_code == 200 and ok.json()["repo"] == "duell-pos" and ok.json()["analysis"] is None
+    assert ok.status_code == 200 and ok.json()["repo"] == "duell-pos" and ok.json()["analysis"]["entities"] == []
     assert pr_client.get("/api/pr/draft", params={"issue": "5000", "base": "master", "repo": "duell-pos"}).status_code == 400
     assert pr_client.get("/api/pr/draft", params={"issue": "5000", "base": "master", "repo": "nope"}).status_code == 400
     payload = {"issue": "5000", "base": "qa-release", "head": "5000-fix", "title": "QA: #5000 x", "body": "- #5000 - x\n  - y\n", "repo": "duell-pos"}

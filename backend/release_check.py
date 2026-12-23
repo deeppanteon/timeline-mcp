@@ -145,30 +145,41 @@ _ENTRY = re.compile(r"^(?P<indent>\s*)-\s*#?\s*(?P<id>\d{3,6})\s*-\s*(?P<title>.
 _BULLET = re.compile(r"^(?P<indent>\s*)[-*]\s+(?P<text>\S.*)$")
 
 
+def _entry_at(lines: List[str], issue_id: str) -> Optional[Tuple[int, int, "re.Match[str]"]]:
+    """The ticket's `- #<id> - <title>` entry in `lines`: (its line, the line after its last bullet, the match)."""
+    for i, line in enumerate(lines):
+        m = _ENTRY.match(line)
+        if not m or m.group("id") != str(issue_id):
+            continue
+        base, end = len(m.group("indent")), i + 1
+        for j in range(i + 1, len(lines)):
+            if not lines[j].strip():
+                continue
+            b = _BULLET.match(lines[j])
+            if not b or len(b.group("indent")) <= base:
+                break
+            end = j + 1
+        return i, end, m
+    return None
+
+
 def release_entry(body: str, issue_id: str) -> Optional[Dict[str, Any]]:
     """
     Finds `- #<id> - <title>` in a PR body and the indented bullets under it.
     Returns {title, bullets: [(level, text)], indent_ok}, or None if absent.
     """
     lines = (body or "").replace("\r\n", "\n").split("\n")
-    for i, line in enumerate(lines):
-        m = _ENTRY.match(line)
-        if not m or m.group("id") != str(issue_id):
-            continue
-        base = len(m.group("indent"))
-        raw: List[Tuple[int, str]] = []
-        for follow in lines[i + 1:]:
-            if not follow.strip():
-                continue
-            b = _BULLET.match(follow)
-            if not b or len(b.group("indent")) <= base:
-                break
-            raw.append((len(b.group("indent")), b.group("text").strip()))
-        depths = sorted({d for d, _ in raw})
-        bullets = [(depths.index(d) + 1, text) for d, text in raw]
-        indent_ok = base == 0 and all(d == 2 * (depths.index(d) + 1) for d in depths)
-        return {"title": m.group("title"), "bullets": bullets, "indent_ok": indent_ok}
-    return None
+    at = _entry_at(lines, issue_id)
+    if not at:
+        return None
+    start, end, m = at
+    base = len(m.group("indent"))
+    raw = [(len(b.group("indent")), b.group("text").strip())
+           for b in (_BULLET.match(line) for line in lines[start + 1:end] if line.strip())]
+    depths = sorted({d for d, _ in raw})
+    bullets = [(depths.index(d) + 1, text) for d, text in raw]
+    indent_ok = base == 0 and all(d == 2 * (depths.index(d) + 1) for d in depths)
+    return {"title": m.group("title"), "bullets": bullets, "indent_ok": indent_ok}
 
 
 # ---- the guard report ----------------------------------------------------------
@@ -256,12 +267,15 @@ GUARD_NEEDS_POS = {
 QUIET_STATES = ("before qa", "live")
 PROD_BASES = ("master", "prod-release")  # the base that updates the production server, per repository
 # What differs per repository: its GitHub slug, the bases a ticket PR can go into, what a stage
-# promises, whether the branch is searched for `.env.dist` / entity changes (duell-admin only), and the
-# `work_base` ticket branches start from (release_coverage lists a branch's own commits against it).
+# promises, the `work_base` ticket branches start from (release_coverage lists a branch's own commits
+# against it) and `entity_dirs`: where its Doctrine entities live and which database each folder maps to
+# (both repositories map the same Client and Admin databases; duell-pos with annotations, duell-admin with attributes).
 REPO_SPECS = {
-    ADMIN: {"slug": REPO, "bases": BASES, "needs": GUARD_NEEDS, "analyze": True, "work_base": "development"},
-    POS: {"slug": "Panteon-norway/duell-pos", "bases": ("qa-release", "prod-release"), "needs": GUARD_NEEDS_POS, "analyze": False,
-          "work_base": "v4-release"},
+    ADMIN: {"slug": REPO, "bases": BASES, "needs": GUARD_NEEDS, "work_base": "development",
+            "entity_dirs": {"shared/src/Entity/Client/": "Client DB", "shared/src/Entity/Admin/": "Admin DB"}},
+    POS: {"slug": "Panteon-norway/duell-pos", "bases": ("qa-release", "prod-release"), "needs": GUARD_NEEDS_POS,
+          "work_base": "v4-release",
+          "entity_dirs": {"src/ClientBundle/Entity/": "Client DB", "src/AdminBundle/Entity/": "Admin DB"}},
 }
 _LEVEL_ORDER = {"ok": 0, "warn": 1, "missing": 2}
 _ISSUE_ID = re.compile(r"\d{3,6}")
@@ -462,14 +476,24 @@ def pr_guard(tickets: List[Dict[str, Any]], facts: Dict[str, Optional[Dict[str, 
 # The team doesn't write migrations, so a database change shows as a changed
 # Doctrine entity, and an environment change as a changed `.env.dist`.
 ENV_FILE = re.compile(r"(^|/)\.env(\.[\w.-]+)?\.dist$")
-ENTITY_DIR = "shared/src/Entity/"
-ENTITY_DIFF_FILE_CHARS = 6000
-ENTITY_DIFF_CHARS = 24000
+# What the AI gets of the entity diffs: each up to ENTITY_DIFF_FILE_CHARS, all together up to ENTITY_DIFF_CHARS.
+# A new or deleted entity goes as its mapping only (`mapping_only`), so a large one fits. Whatever is still cut or
+# left out is marked in the prompt and reported as a warning. The prompt is one command-line argument, and Linux
+# caps one at 128 KiB, so these stay well below that next to the task text.
+ENTITY_DIFF_FILE_CHARS = 12000
+ENTITY_DIFF_CHARS = 40000
+SQL_MAX_CHARS = 10000  # one statement; a CREATE TABLE of a wide entity runs to a few thousand
 _ENV_LINE = re.compile(r"^([+-])\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
-_SQL_LINE = re.compile(r"^(CLIENT|ADMIN)\s*:\s*(.+?)\s*;?\s*$", re.IGNORECASE)
+_SQL_LINE = re.compile(r"^(CLIENT|ADMIN)\s*:\s*(.*)$", re.IGNORECASE)
 _SQL_START = re.compile(r"^(ALTER|CREATE|DROP|RENAME|INSERT|UPDATE)\b", re.IGNORECASE)
+# `#[ORM\Table(name: 'x')]`, `@ORM\Table(name="x", …)` (also over several lines) or `#[ORM\Table('x')]`.
+_TABLE = re.compile(r"""ORM\\Table\s*\(\s*(?:["']([^"']+)["']|(?:[^()]|\([^()]*\))*?\bname\s*[:=]\s*["']([^"']+)["'])""")
+_CLASS = re.compile(r"^\s*(?:(?:final|abstract|readonly)\s+)*class\s+\w+")
+_PROPERTY = re.compile(r"^\s*(?:(?:public|protected|private|readonly|static|var)\s+)+(?:\??[\w\\|]+\s+)?\$\w+")
 SQL_MARK = "---SQL---"
 DB_LABEL = {"CLIENT": "Client DB", "ADMIN": "Admin DB"}
+DB_KEY = {label: key for key, label in DB_LABEL.items()}
+DEPLOY_LABEL = "**Before release (not part of the release note)**"
 
 
 def parse_env_changes(diff: str) -> Dict[str, List[str]]:
@@ -501,8 +525,34 @@ def parse_branch_index(ls_remote: str) -> Dict[str, List[str]]:
     return {issue: sorted(names) for issue, names in index.items()}
 
 
-def _entity_db(path: str) -> str:
-    return "Admin DB" if "/Entity/Admin/" in path else "Client DB" if "/Entity/Client/" in path else "DB"
+def entity_db(repo_name: str, path: str) -> Optional[str]:
+    """The database a PHP file under one of the repo's `entity_dirs` maps to (Client DB / Admin DB), else None."""
+    if not path.endswith(".php"):
+        return None
+    return next((db for folder, db in REPO_SPECS[repo_name]["entity_dirs"].items() if path.startswith(folder)), None)
+
+
+def entity_table(source: str) -> Optional[str]:
+    """The table an entity's `ORM\\Table` declares (attribute or annotation), or None when it declares none."""
+    m = _TABLE.search(source or "")
+    return (m.group(1) or m.group(2)) if m else None
+
+
+def mapping_only(diff: str) -> str:
+    """
+    A new or deleted entity's diff cut down to what its SQL needs: the class line, every line with an `ORM\\`
+    mapping (one running over several lines is kept whole) and the property declarations. Method bodies,
+    comments and `use` lines go, which is most of a large entity.
+    """
+    kept, depth = [], 0
+    for line in diff.splitlines():
+        code = line[1:] if line[:1] in "+- " else line
+        mapping = depth > 0 or "ORM\\" in code
+        if mapping or _CLASS.match(code) or _PROPERTY.match(code):
+            kept.append(line)
+        if mapping:
+            depth = max(0, depth + code.count("(") - code.count(")"))
+    return "\n".join(kept) + "\n" if kept else ""
 
 
 def shared_bases(repo_name: str, base: str) -> List[str]:
@@ -558,14 +608,25 @@ def fetch_for_pr(repo: _Repo, repo_name: str, base: str, head: str) -> None:
         pass
 
 
-def branch_changes(repo: _Repo, base: str, head: str, shared: Sequence[str] = ()) -> Dict[str, Any]:
+def _file_at(repo: _Repo, ref: str, path: str) -> str:
+    """The file's content at `ref`, or "" when git can't show it."""
+    try:
+        return repo.run("git", "show", f"{ref}:{path}", timeout=60)
+    except ReleaseCheckError:
+        return ""
+
+
+def branch_changes(repo: _Repo, base: str, head: str, shared: Sequence[str] = (), repo_name: str = ADMIN) -> Dict[str, Any]:
     """
     What the branch changes, from the `origin/` refs: {env: {added, changed, removed, files},
-    entities: [{path, db, status, diff}]}. With `shared` the diff starts at the branch's
+    entities: [{path, db, status, table, diff}]}. With `shared` the diff starts at the branch's
     `fork_point`, so other tickets' changes on the work base stay out; without it (or when
-    the branch has no own part left) it is the three-dot diff against `base`. An entity
-    file counts when its mapping (a line with `ORM\\`) changed, or it was added or deleted;
-    a mode-only or comment-only change is skipped.
+    the branch has no own part left) it is the three-dot diff against `base`. An entity is a
+    PHP file under one of the repo's `entity_dirs`; it counts when its mapping (a line with
+    `ORM\\`) changed, or it was added or deleted; a mode-only or comment-only change is skipped.
+    `table` is what its `ORM\\Table` declares (None: none declared), read from the whole file,
+    because a changed column's hunk doesn't reach the top of the class. A new or deleted
+    entity's diff is its mapping only (`mapping_only`).
     """
     fork = fork_point(repo, head, shared) if shared else None
     span = f"{fork}..origin/{head}" if fork else f"origin/{base}...origin/{head}"
@@ -577,13 +638,21 @@ def branch_changes(repo: _Repo, base: str, head: str, shared: Sequence[str] = ()
         env.update(parse_env_changes(repo.run("git", "diff", "-U0", span, "--", *env_files, timeout=60)))
     entities = []
     for status, path in files:
-        if not (path.startswith(ENTITY_DIR) and path.endswith(".php")):
+        db = entity_db(repo_name, path)
+        if not db:
             continue
         diff = repo.run("git", "diff", "-U2", span, "--", path, timeout=60)
         mapping = [l for l in diff.splitlines() if l[:1] in "+-" and not l.startswith(("+++", "---")) and "ORM\\" in l]
-        if mapping or status in ("A", "D"):
-            body = diff[diff.find("@@"):] if "@@" in diff else diff
-            entities.append({"path": path, "db": _entity_db(path), "status": status, "diff": body})
+        if not (mapping or status in ("A", "D")):
+            continue
+        body = diff[diff.find("@@"):] if "@@" in diff else diff
+        if status in ("A", "D"):  # the whole file is in the diff, one side of it
+            sign = "-" if status == "D" else "+"
+            table = entity_table("\n".join(l[1:] for l in body.splitlines() if l.startswith(sign)))
+            body = mapping_only(body)
+        else:
+            table = entity_table(_file_at(repo, f"origin/{head}", path))
+        entities.append({"path": path, "db": db, "status": status, "table": table, "diff": body})
     return {"env": env, "entities": entities}
 
 
@@ -596,16 +665,73 @@ def env_lines(env: Dict[str, Any]) -> List[str]:
             + [f"    - {name}=" for name in names] + [f"    - {name} (removed)" for name in env["removed"]])
 
 
-def deploy_notes(*groups: List[str]) -> List[str]:
+def env_not_in(env: Dict[str, Any], notes: Sequence[str]) -> Dict[str, Any]:
+    """`env` without the variables `notes` already name (notes carried over from an earlier PR)."""
+    text = "\n".join(notes)
+    missing = lambda names: [n for n in names if not re.search(rf"(?<!\w){re.escape(n)}(?!\w)", text)]
+    return {**env, "added": missing(env["added"]), "changed": missing(env["changed"]), "removed": missing(env["removed"])}
+
+
+def deploy_notes(*groups: List[str], carried: Sequence[str] = ()) -> List[str]:
     """
     The environment-variable and SQL lines as their own block after the release-note entry (a blank line,
     a rule and a label), at top level, so `release_entry` stops before it and the release note never
-    picks them up. Empty when there is nothing to do before release.
+    picks them up. `carried` are notes taken as they are from earlier PRs (`carried_notes`), put first.
+    Empty when there is nothing to do before release.
     """
     lines = [line[2:] if line.startswith("  ") else line for group in groups for line in group]
+    if carried and lines:
+        lines = [""] + lines
+    lines = list(carried) + lines
     if not lines:
         return []
-    return ["", "---", "", "**Before release (not part of the release note)**", ""] + lines
+    return ["", "---", "", DEPLOY_LABEL, ""] + lines
+
+
+def before_release(body: str, issue_id: str) -> List[str]:
+    """
+    What a PR description has after the ticket's release-note entry, up to another ticket's entry: the desk's
+    Before release block (its rule and label dropped) or notes written by hand (SQL, environment variables).
+    Empty when the entry is missing or nothing follows it.
+    """
+    lines = (body or "").replace("\r\n", "\n").split("\n")
+    at = _entry_at(lines, issue_id)
+    if not at:
+        return []
+    rest: List[str] = []
+    for line in lines[at[1]:]:
+        if _ENTRY.match(line):
+            break
+        if re.fullmatch(r"\s*(?:-{3,}|\*{3,}|_{3,})\s*", line) or line.strip() == DEPLOY_LABEL:
+            continue
+        rest.append(line.rstrip())
+    while rest and not rest[0].strip():
+        rest.pop(0)
+    while rest and not rest[-1].strip():
+        rest.pop()
+    return rest
+
+
+def carried_notes(prs: Sequence[Dict[str, Any]], issue_id: str) -> Tuple[List[str], List[int]]:
+    """
+    The `before_release` notes of `prs` (a ticket's QA PRs, for its PROD PR), oldest PR first, and the PRs they
+    came from. A PR whose notes add no line the earlier ones don't have is skipped; with notes from more than
+    one PR each part is headed by its PR number.
+    """
+    blocks: List[Tuple[int, List[str]]] = []
+    seen: Set[str] = set()
+    for pr in sorted(prs, key=lambda p: p.get("number") or 0):
+        block = before_release(pr.get("body") or "", issue_id)
+        lines = {line.strip() for line in block if line.strip()}
+        if lines and not lines <= seen:
+            blocks.append((pr.get("number") or 0, block))
+            seen |= lines
+    if len(blocks) == 1:
+        return blocks[0][1], [blocks[0][0]]
+    out: List[str] = []
+    for number, block in blocks:
+        out += ([""] if out else []) + [f"From PR #{number}:", ""] + block
+    return out, [number for number, _ in blocks]
 
 
 def sql_lines(statements: Dict[str, List[str]]) -> List[str]:
@@ -616,35 +742,96 @@ def sql_lines(statements: Dict[str, List[str]]) -> List[str]:
     return lines
 
 
-def parse_ai_sql(text: str) -> Dict[str, List[str]]:
-    """`CLIENT: …` / `ADMIN: …` lines from the AI's SQL part; anything that isn't a plain statement is dropped."""
-    found: Dict[str, List[str]] = {"CLIENT": [], "ADMIN": []}
-    for line in (text or "").splitlines():
-        m = _SQL_LINE.match(line.strip())
-        if not m or not _SQL_START.match(m.group(2)) or len(m.group(2)) > 1000:
+def _open_parens(text: str) -> int:
+    return text.count("(") - text.count(")")
+
+
+def split_ai_sql(text: str) -> Tuple[Dict[str, List[str]], List[str]]:
+    """
+    The AI's SQL part as {CLIENT: [...], ADMIN: [...]} and the lines left out of it. A statement starts on a
+    `CLIENT: …` / `ADMIN: …` line, and while its parentheses are open the next lines belong to it (a CREATE TABLE
+    written over several lines, joined into one). It is kept when it is a plain ALTER/CREATE/DROP/RENAME/INSERT/
+    UPDATE with its parentheses closed, up to SQL_MAX_CHARS; anything else, chatter included, is left out and
+    returned, so a lost statement can be reported instead of vanishing.
+    """
+    groups: List[Tuple[Optional[str], List[str]]] = []
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("```") or line.upper() == "NONE":
             continue
-        stmt = m.group(2)
-        if stmt not in found[m.group(1).upper()]:
-            found[m.group(1).upper()].append(stmt)
-    return found
+        m = _SQL_LINE.match(line)
+        if m:
+            groups.append((m.group(1).upper(), [m.group(2).strip()]))
+        elif groups and groups[-1][0] and (not " ".join(groups[-1][1]).strip() or _open_parens(" ".join(groups[-1][1])) > 0):
+            groups[-1][1].append(line)
+        else:
+            groups.append((None, [line]))
+    found: Dict[str, List[str]] = {"CLIENT": [], "ADMIN": []}
+    skipped: List[str] = []
+    for key, parts in groups:
+        stmt = " ".join(part for part in parts if part).strip().rstrip(";").rstrip()
+        if key and _SQL_START.match(stmt) and _open_parens(stmt) == 0 and len(stmt) <= SQL_MAX_CHARS:
+            if stmt not in found[key]:
+                found[key].append(stmt)
+        else:
+            skipped.append(f"{key}: {stmt}" if key else stmt)
+    return found, skipped
 
 
-def _entity_prompt(entities: List[Dict[str, Any]]) -> str:
-    parts, used = [], 0
+def parse_ai_sql(text: str) -> Dict[str, List[str]]:
+    """The statements of `split_ai_sql`, without what was left out."""
+    return split_ai_sql(text)[0]
+
+
+def _entity_name(entity: Dict[str, Any]) -> str:
+    return entity["path"].rsplit("/", 1)[-1]
+
+
+def _table_or_default(entity: Dict[str, Any]) -> str:
+    """The declared table, else Doctrine's default naming (no naming strategy is configured): the class name."""
+    return entity.get("table") or _entity_name(entity)[:-len(".php")]
+
+
+def sql_gaps(entities: List[Dict[str, Any]], statements: Dict[str, List[str]]) -> List[str]:
+    """`Name.php (table, Client DB)` of every entity whose table no statement for its database names."""
+    gaps = []
     for e in entities:
-        diff = e["diff"][:ENTITY_DIFF_FILE_CHARS]
+        table = _table_or_default(e)
+        named = re.compile(rf"(?<![\w$]){re.escape(table)}(?![\w$])", re.IGNORECASE)
+        if not any(named.search(stmt) for stmt in statements.get(DB_KEY.get(e["db"], ""), [])):
+            gaps.append(f"{_entity_name(e)} ({table}, {e['db']})")
+    return gaps
+
+
+def _entity_prompt(entities: List[Dict[str, Any]]) -> Tuple[str, List[str]]:
+    """
+    The entity diffs for the SQL prompt, each headed by its path, database and table, and a warning for each diff
+    that had to be cut (ENTITY_DIFF_FILE_CHARS, at a line end, marked in the prompt) or left out (over
+    ENTITY_DIFF_CHARS together), since its SQL then can't be complete.
+    """
+    parts, warnings, used = [], [], 0
+    for e in entities:
+        name, diff = _entity_name(e), e["diff"]
+        cut = len(diff) > ENTITY_DIFF_FILE_CHARS
+        if cut:
+            end = diff.rfind("\n", 0, ENTITY_DIFF_FILE_CHARS) + 1 or ENTITY_DIFF_FILE_CHARS
+            diff = diff[:end] + f"(diff cut here: {len(e['diff']) - end} more characters not shown; write SQL only for what is shown)\n"
         if used + len(diff) > ENTITY_DIFF_CHARS:
-            parts.append(f"=== {e['path']} ({e['db']}): diff left out, too large; mention nothing about it ===")
+            parts.append(f"=== {e['path']} ({e['db']}): diff left out, too large; write nothing for it ===")
+            warnings.append(f"{name} was left out of the AI's SQL (the entity diffs are too large together): write its SQL yourself.")
             continue
         used += len(diff)
-        kind = {"A": "new file", "D": "deleted file"}.get(e["status"], "changed")
-        parts.append(f"=== {e['path']} ({e['db']}, {kind}) ===\n{diff}")
-    return "\n".join(parts)
+        if cut:
+            warnings.append(f"{name}'s diff was too long for the AI and was cut, so its SQL may be incomplete: check it against the entity.")
+        kind = {"A": "new file, mapping only", "D": "deleted file, mapping only"}.get(e["status"], "changed")
+        table = f"table {e['table']}" if e.get("table") else f"no ORM\\Table, so Doctrine's default table name {_table_or_default(e)}"
+        parts.append(f"=== {e['path']} ({e['db']}, {kind}, {table}) ===\n{diff}")
+    return "\n".join(parts), warnings
 
 
 def _commit_notes(repo: _Repo, repo_name: str, base: str, head: str, warnings: List[str]) -> Dict[str, Any]:
     try:
-        return branch_changes(repo, base, head, shared_bases(repo_name, base))
+        return branch_changes(repo, base, head, shared_bases(repo_name, base), repo_name)
     except ReleaseCheckError as exc:
         warnings.append(f"Couldn't read the branch diff for environment and database changes: {exc}")
         return {"env": {"added": [], "changed": [], "removed": [], "files": []}, "entities": []}
@@ -653,7 +840,8 @@ def _commit_notes(repo: _Repo, repo_name: str, base: str, head: str, warnings: L
 def summarize_changes(changes: Dict[str, Any]) -> Dict[str, Any]:
     env = changes["env"]
     return {"env": {k: env[k] for k in ("added", "changed", "removed", "files")},
-            "entities": [{k: e[k] for k in ("path", "db", "status")} for e in changes["entities"]]}
+            "entities": [{"path": e["path"], "db": e["db"], "status": e["status"], "table": _table_or_default(e)}
+                         for e in changes["entities"]]}
 
 
 # ---- creating a missing PR -------------------------------------------------
@@ -695,12 +883,52 @@ def _open_prs(repo: _Repo, base: str) -> List[Dict[str, Any]]:
                         "--json", "number,title,headRefName,url") or []
 
 
+def earlier_prs(repo: _Repo, repo_name: str, issue: str, base: str) -> List[Dict[str, Any]]:
+    """
+    The ticket's PRs into the repository's other base, each with its `state`: the merged ones first (newest
+    first, as gh lists them), then the open ones.
+    """
+    found: List[Dict[str, Any]] = []
+    for other in REPO_SPECS[repo_name]["bases"]:
+        if other == base:
+            continue
+        for state in ("merged", "open"):
+            prs = repo.gh_json("pr", "list", "--base", other, "--state", state, "--limit", "100",
+                               "--json", "number,title,headRefName,body,mergedAt") or []
+            found += [dict(pr, state=state) for pr in prs if pr_task_id(pr) == issue]
+    return found
+
+
+def prod_notes(repo: _Repo, repo_name: str, issue: str, base: str,
+               earlier: Sequence[Dict[str, Any]]) -> Tuple[List[str], List[int]]:
+    """
+    For a PROD PR, the Before release notes of the ticket's QA PRs (`carried_notes`) and their PR numbers: the SQL
+    and environment variables they list have to reach production too. A QA PR merged before the ticket's last
+    merged PR into `base` is left out, since its notes went to production with that one. Nothing for a QA PR.
+    """
+    if base != REPO_SPECS[repo_name]["bases"][-1] or not earlier:
+        return [], []
+    merged = repo.gh_json("pr", "list", "--base", base, "--state", "merged", "--limit", "100",
+                          "--json", "number,title,headRefName,mergedAt") or []
+    shipped = max((pr.get("mergedAt") or "" for pr in merged if pr_task_id(pr) == issue), default="")
+    current = [pr for pr in earlier
+               if not (shipped and pr["state"] == "merged" and (pr.get("mergedAt") or shipped) < shipped)]
+    return carried_notes(current, issue)
+
+
+def _pr_list(numbers: Sequence[int]) -> str:
+    return ", ".join(f"PR #{n}" for n in numbers)
+
+
 def draft_pr(repo_dir: Optional[str], issue_id: Any, base: Any, title: str = "",
              runner: Runner = _subprocess_runner, repo_name: str = ADMIN) -> Dict[str, Any]:
     """
     The suggested PR for a ticket: `QA: #id title` / `PROD: #id title`, the
     release-note entry (from the ticket's earlier PR if it has one, else its
     commit subjects, `ticket_commits`), the branches on origin and any PR that is already open.
+    After the entry, a Before release block (`deploy_notes`): for a PROD PR the notes of the
+    ticket's QA PRs (`prod_notes`, listed in `notes_from`), plus the branch's `.env.dist`
+    variables those don't name yet; entity changes the notes name no SQL for are warnings.
     Nothing is created. `repo_name` picks duell-admin (default) or duell-pos.
     """
     issue, base = _check_issue_base(issue_id, base, repo_name)
@@ -712,26 +940,19 @@ def draft_pr(repo_dir: Optional[str], issue_id: Any, base: Any, title: str = "",
     lines = [f"- #{issue} - {entry_title}"]
     source = "title"
     # Earlier PRs for this ticket carry the entry the release note is built from.
-    for other in REPO_SPECS[repo_name]["bases"]:
-        if other == base:
-            continue
-        for state in ("merged", "open"):
-            prs = repo.gh_json("pr", "list", "--base", other, "--state", state, "--limit", "100",
-                               "--json", "number,title,headRefName,body") or []
-            for pr in prs:
-                entry = pr_task_id(pr) == issue and release_entry(pr.get("body") or "", issue)
-                if entry and entry["bullets"]:
-                    lines = [f"- #{issue} - {entry_title if title else entry['title']}"] + [
-                        "  " * level + f"- {text}" for level, text in entry["bullets"]]
-                    source = f"PR #{pr['number']}"
-                    break
-            if source != "title":
-                break
-        if source != "title":
+    earlier = earlier_prs(repo, repo_name, issue, base)
+    for pr in earlier:
+        entry = release_entry(pr.get("body") or "", issue)
+        if entry and entry["bullets"]:
+            lines = [f"- #{issue} - {entry_title if title else entry['title']}"] + [
+                "  " * level + f"- {text}" for level, text in entry["bullets"]]
+            source = f"PR #{pr['number']}"
             break
+    carried, notes_from = prod_notes(repo, repo_name, issue, base, earlier)
     head = branches[0] if len(branches) == 1 else None
     analysis = None
     warnings: List[str] = []
+    env_notes: List[str] = []
     if branches:
         try:  # best effort: without the branch the body is just the heading line
             fetch_for_pr(repo, repo_name, base, branches[0])
@@ -740,19 +961,22 @@ def draft_pr(repo_dir: Optional[str], issue_id: Any, base: Any, title: str = "",
                 if unique:
                     lines += [f"  - {s}" for s in unique]
                     source = "commits"
-            if REPO_SPECS[repo_name]["analyze"]:
-                changes = _commit_notes(repo, repo_name, base, branches[0], warnings)
-                analysis = summarize_changes(changes)
-                if source in ("title", "commits"):  # an earlier PR's entry already has its own, reviewed notes
-                    lines += deploy_notes(env_lines(changes["env"]))
+            changes = _commit_notes(repo, repo_name, base, branches[0], warnings)
+            analysis = summarize_changes(changes)
+            env_notes = env_lines(env_not_in(changes["env"], carried))
+            gaps = sql_gaps(changes["entities"], {"CLIENT": carried, "ADMIN": carried}) if carried else []
+            if gaps:
+                warnings.append(f"The notes carried over from {_pr_list(notes_from)} have no SQL naming {', '.join(gaps)}: "
+                                "add it if the change needs any, or press Write with AI to write the SQL for every entity change.")
         except ReleaseCheckError:
             pass
+    lines += deploy_notes(env_notes, carried=carried)
     return {
         "issue_id": issue, "base": base,
         "title": f"{PR_PREFIX[base]}: #{issue} {title}".strip(),
         "body": "\n".join(lines) + "\n", "source": source,
         "branches": branches, "head": head, "existing": existing, "repo": repo_name, "label": PR_LABEL[base],
-        "analysis": analysis, "warnings": warnings,
+        "analysis": analysis, "notes_from": notes_from, "warnings": warnings,
     }
 
 
@@ -980,12 +1204,13 @@ AI_SCOPE = {
 AI_SQL_PROMPT = """
 The branch also changes Doctrine entities (the database has no migrations, so the SQL goes in the PR description). After the markdown entry, write a line containing exactly {mark} and then the SQL, one statement per line:
 
-CLIENT: <MySQL 8 statement>   for entities under Entity/Client
-ADMIN: <MySQL 8 statement>    for entities under Entity/Admin
+CLIENT: <MySQL 8 statement>   for files marked Client DB
+ADMIN: <MySQL 8 statement>    for files marked Admin DB
 
-- Take table and column names from #[ORM\\Table(name: ...)] and #[ORM\\Column(name: ...)], otherwise Doctrine's default underscore naming (a property billingZip becomes billing_zip).
-- Write only what brings an existing database in line with the diff: ALTER TABLE ... ADD / MODIFY / DROP / CHANGE, CREATE TABLE, CREATE INDEX, DROP INDEX. Use the column type, length, nullability and default from the #[ORM\\Column] attribute (nullable: true means DEFAULT NULL).
-- One statement per line, no trailing semicolon, no comments, no explanations, no code fence.
+- The heading of each file gives its table: use exactly that name, never one made from the class name. The mapping is PHP attributes (#[ORM\\Column(name: 'x', ...)]) or docblock annotations (@ORM\\Column(name="x", ...)); take each column name from its name argument. No naming strategy is configured, so a column without a name is the property name exactly as written.
+- Write only what brings an existing database in line with the diff: ALTER TABLE ... ADD / MODIFY / DROP / CHANGE, CREATE TABLE, CREATE INDEX, DROP INDEX, DROP TABLE. Use the column type, length, precision, scale, nullability and default from the column mapping (nullable true means DEFAULT NULL).
+- A new or deleted file shows only its mapping lines and properties; a CREATE TABLE lists every mapped column of it.
+- Each statement starts on its own CLIENT: or ADMIN: line; keep it on that one line, no trailing semicolon, no comments, no explanations, no code fence.
 - If the diffs change no table, column or index (for example only a getter, a lifecycle callback or a comment), write exactly NONE after the marker.
 
 Entity file diffs:
@@ -1067,13 +1292,14 @@ def ai_pr_body(repo_dir: Optional[str], issue_id: Any, base: Any, head: Any, tit
     if not portion:
         raise ValueError(f"{head} has no #{issue} commits that aren't in {base} yet, so there is nothing to describe."
                          if scope == "unreleased" else f"#{issue} has no commits to describe.")
-    changes = (_commit_notes(repo, repo_name, base, head, warnings) if REPO_SPECS[repo_name]["analyze"]
-               else {"env": {"added": [], "changed": [], "removed": [], "files": []}, "entities": []})
+    changes = _commit_notes(repo, repo_name, base, head, warnings)
     title = (title or "").strip()
     prompt = AI_PROMPT.format(issue=issue, title=title or "(unknown)", base=base, scope=AI_SCOPE[scope],
                               context=task_context(task), commits="\n".join([heading] + [f"- {line}" for line in lines]))
     if changes["entities"]:
-        prompt += AI_SQL_PROMPT.format(mark=SQL_MARK, entities=_entity_prompt(changes["entities"]))
+        entity_text, entity_warnings = _entity_prompt(changes["entities"])
+        warnings += entity_warnings
+        prompt += AI_SQL_PROMPT.format(mark=SQL_MARK, entities=entity_text)
     # The prompt stays the first argument: --tools takes a list and would swallow a prompt placed after it.
     code, out, err = runner((claude, "-p", prompt, "--tools", "", "--no-session-persistence", "--strict-mcp-config",
                              "--disable-slash-commands"), tempfile.gettempdir(), AI_TIMEOUT)
@@ -1082,9 +1308,20 @@ def ai_pr_body(repo_dir: Optional[str], issue_id: Any, base: Any, head: Any, tit
         raise ReleaseCheckError(f"`claude` failed: {detail[-1] if detail else f'exit {code}'}")
     text, _, sql_part = out.partition(SQL_MARK)
     body = clean_ai_body(text, issue, title).rstrip("\n")
-    statements = parse_ai_sql(sql_part) if changes["entities"] else {"CLIENT": [], "ADMIN": []}
-    if changes["entities"] and not (statements["CLIENT"] or statements["ADMIN"]) and sql_part.strip().upper() != "NONE":
+    statements, skipped = split_ai_sql(sql_part) if changes["entities"] else ({"CLIENT": [], "ADMIN": []}, [])
+    gaps = sql_gaps(changes["entities"], statements)
+    if gaps and not (statements["CLIENT"] or statements["ADMIN"]) and sql_part.strip().upper() != "NONE":
         warnings.append("Entity files changed, but the AI wrote no SQL for them. Check the entity changes yourself.")
+    elif gaps:
+        warnings.append(f"No SQL names the table of {', '.join(gaps)}: check whether "
+                        + ("its change needs" if len(gaps) == 1 else "their changes need") + " any.")
+    if skipped:
+        warnings.append(f"{len(skipped)} line{'' if len(skipped) == 1 else 's'} of the AI's SQL left out, not a complete "
+                        f"CLIENT:/ADMIN: statement: {skipped[0][:160]}{' …' if len(skipped) > 1 else ''} Check the SQL.")
+    _, notes_from = prod_notes(repo, repo_name, issue, base, earlier_prs(repo, repo_name, issue, base))
+    if notes_from:
+        warnings.append(f"{_pr_list(notes_from)} had Before release notes; here the AI's SQL stands instead. Compare them "
+                        "before creating: data changes written there by hand (INSERT, UPDATE) can't be seen in the entities.")
     body = "\n".join([body] + deploy_notes(env_lines(changes["env"]), sql_lines(statements))) + "\n"
     return {"body": body, "source": "ai", "scope": scope, "commits": len(portion), "counts": commit_counts(commits),
             "comments": len(task.get("comments") or []) if task else None, "analysis": summarize_changes(changes),
@@ -1143,25 +1380,61 @@ def create_pr(repo_dir: Optional[str], issue_id: Any, base: Any, head: Any, titl
             "repo": repo_name, "label": label, "warnings": [label_warning] if label_warning else []}
 
 
+def _pr_health(pr: Dict[str, Any]) -> Dict[str, Any]:
+    """Compact merge/review/CI health extracted from a `gh pr list/view` payload."""
+    review_raw = str(pr.get("reviewDecision") or "").upper()
+    review = {
+        "APPROVED": "approved",
+        "CHANGES_REQUESTED": "changes_requested",
+        "REVIEW_REQUIRED": "review_required",
+    }.get(review_raw)
+    checks_raw = pr.get("statusCheckRollup") or []
+    checks = None
+    if isinstance(checks_raw, list) and checks_raw:
+        failed = pending = passed = False
+        for c in checks_raw:
+            if not isinstance(c, dict):
+                continue
+            name = str(c.get("name") or c.get("context") or "").lower()
+            desc = str(c.get("description") or "").lower()
+            if "snyk" in name and "limit of private tests" in desc:
+                continue
+            status = str(c.get("status") or "").upper()
+            conc = str(c.get("conclusion") or c.get("state") or "").upper()
+            if conc in ("FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED"):
+                failed = True
+            elif status in ("IN_PROGRESS", "QUEUED", "PENDING", "WAITING") or conc in ("PENDING", "EXPECTED"):
+                pending = True
+            elif conc in ("SUCCESS", "NEUTRAL", "SKIPPED"):
+                passed = True
+        checks = "failed" if failed else "pending" if pending else "passing" if passed else None
+    return {
+        "draft": bool(pr.get("isDraft")),
+        "conflict": str(pr.get("mergeable") or "").upper() == "CONFLICTING",
+        "review": review,
+        "checks": checks,
+    }
+
+
 def open_prs(repo_dir: Optional[str], name: str, runner: Runner = _subprocess_runner) -> List[Dict[str, Any]]:
     """
     Every open PR into the repo's release bases, with the ticket number its branch carries:
-    [{repo, base, number, url, head, issue}]. Read only (`gh pr list`); the Coverage page shows
+    [{repo, base, number, url, head, issue, health}]. Read only (`gh pr list`); the Coverage page shows
     a created PR's number from this until it is merged.
     """
     spec = REPO_SPECS[name]
     repo = open_repo(repo_dir or default_repo_dir(name), runner, spec["slug"])
     with ThreadPoolExecutor(max_workers=4) as pool:
         lists = {b: pool.submit(repo.gh_json, "pr", "list", "--base", b, "--state", "open", "--limit", "100",
-                                "--json", "number,headRefName,url") for b in spec["bases"]}
+                                "--json", "number,headRefName,url,isDraft,mergeable,reviewDecision,statusCheckRollup") for b in spec["bases"]}
         return [{"repo": name, "base": b, "number": pr["number"], "url": pr.get("url"), "head": pr.get("headRefName"),
-                 "issue": task_id_from_branch(pr.get("headRefName") or "")}
+                 "issue": task_id_from_branch(pr.get("headRefName") or ""), "health": _pr_health(pr)}
                 for b, f in lists.items() for pr in (f.result() or [])]
 
 
 def pr_status(repo_dir: Optional[str], name: str, number: Any, runner: Runner = _subprocess_runner) -> Dict[str, Any]:
     """
-    Current state of one PR on GitHub (`gh pr view`): {repo, base, number, state, url, head, issue, merged_at}.
+    Current state of one PR on GitHub (`gh pr view`): {repo, base, number, state, url, head, issue, merged_at, health}.
     `state` is lowercase ("open", "merged", "closed"). Read only.
     """
     if name not in REPO_SPECS:
@@ -1171,7 +1444,8 @@ def pr_status(repo_dir: Optional[str], name: str, number: Any, runner: Runner = 
         raise ValueError("PR number must be a positive integer.")
     spec = REPO_SPECS[name]
     repo = open_repo(repo_dir or default_repo_dir(name), runner, spec["slug"])
-    pr = repo.gh_json("pr", "view", num, "--json", "number,state,headRefName,baseRefName,url,mergedAt") or {}
+    pr = repo.gh_json("pr", "view", num, "--json",
+                      "number,state,headRefName,baseRefName,url,mergedAt,isDraft,mergeable,reviewDecision,statusCheckRollup") or {}
     if not pr or not pr.get("number"):
         raise LookupError(f"PR #{num} not found in {name}.")
     raw_state = str(pr.get("state") or "").lower()
@@ -1186,6 +1460,7 @@ def pr_status(repo_dir: Optional[str], name: str, number: Any, runner: Runner = 
         "head": pr.get("headRefName"),
         "issue": task_id_from_branch(pr.get("headRefName") or ""),
         "merged_at": pr.get("mergedAt"),
+        "health": _pr_health(pr),
     }
 
 

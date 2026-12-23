@@ -1164,7 +1164,6 @@ function prDialog(draft) {
   return new Promise((resolve) => {
     let result = null;
     const dialog = h("dialog", { class: "tl-dialog tl-modal pr-dialog", "aria-label": `Create a PR into ${draft.repo} ${draft.base}` });
-    const entities = draft.repo === "duell-admin"; // only duell-admin has .env.dist and entity files to look at
     const title = h("input", { id: "pr-title", type: "text", value: draft.title, maxlength: "250", "aria-label": "PR title" });
     const body = h("textarea", { id: "pr-desc", rows: "16", spellcheck: "false", "aria-label": "PR description" }, draft.body);
     const branch = h("select", { id: "pr-branch", "aria-label": "Branch" }, draft.branches.map((b) => h("option", { value: b, selected: b === draft.head }, b)));
@@ -1235,8 +1234,10 @@ function prDialog(draft) {
     // What the branch changes against the base: .env.dist variables (added to the description with empty
     // values) and Doctrine entities (the AI writes their SQL).
     const findings = h("div", { class: "pr-findings", hidden: true });
-    const showFindings = (analysis, warnings, sql) => {
+    const showFindings = (analysis, warnings, sql, notesFrom) => {
       const lines = [];
+      const carried = (notesFrom || []).map((n) => `#${n}`).join(", ");
+      if (carried) lines.push(`Before release notes carried over from PR ${carried} (SQL, environment variables): check they still apply.`);
       if (analysis) {
         const vars = [...analysis.env.added, ...analysis.env.changed];
         if (vars.length) lines.push(h("div", { class: "pr-vars" },
@@ -1244,16 +1245,17 @@ function prDialog(draft) {
           h("div", { class: "pr-var-list" }, vars.map((v) => h("code", { class: "pr-var" }, v)))));
         if (analysis.env.removed.length) lines.push(`.env.dist: removed ${analysis.env.removed.join(", ")}.`);
         if (analysis.entities.length) {
-          const names = analysis.entities.map((e) => `${e.path.split("/").pop().replace(/\.php$/, "")} (${e.db})`).join(", ");
+          const names = analysis.entities.map((e) => `${e.path.split("/").pop().replace(/\.php$/, "")} (table ${e.table}, ${e.db})`).join(", ");
           lines.push(sql ? `Entity changes: ${names}. SQL added below (${sql} statement${sql === 1 ? "" : "s"}): check it.`
-            : `Entity changes: ${names}. Press Write with AI to add the SQL.`);
+            : carried ? `Entity changes: ${names}. Check the carried-over SQL covers them, or press Write with AI to write the SQL for all of them.`
+              : `Entity changes: ${names}. Press Write with AI to add the SQL.`);
         }
       }
       for (const w of warnings || []) lines.push(w);
       put(findings, h("h3", {}, "What this branch changes"), lines.map((line) => (typeof line === "string" ? h("p", {}, line) : line)));
       findings.hidden = !lines.length;
     };
-    showFindings(draft.analysis, draft.warnings, 0);
+    showFindings(draft.analysis, draft.warnings, 0, draft.notes_from);
     // Every commit of the ticket, marked by where it is against this PR's target: what each AI button writes from.
     const STATE_TEXT = { this_pr: "In this PR", pending: "Not released", released: "Released", unknown: "Unknown" };
     const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
@@ -1383,7 +1385,7 @@ function prDialog(draft) {
         preview),
       h("p", { class: "note pr-ai-note" }, "Write with AI uses your Claude. Full task gets the task description, its conversation and every commit "
         + "of the ticket in both repositories; Unreleased only gets this PR's commits, with the task text as background."
-        + (entities ? " Both also get the diffs of changed entity files, for the SQL." : "")))),
+        + " Both also get the mapping of changed entity files, with each one's table, for the SQL."))),
     problem,
     h("footer", {},
       h("span", { class: "pr-hint" }, "Ctrl + Enter creates the PR"),
@@ -4755,6 +4757,990 @@ async function showReleases(force) {
   if (view.isConnected) trackGuard();  // the live open PRs, and a new PR check when the last one is over 30 minutes old
 }
 
+// ---- today: dev workspace -------------------------------------------------
+// Ticket-centric full-width view: each ticket appears ONCE in the Main Area
+// (In Development, Ready to Ship / Release Action, On QA — Watch / Follow-Up),
+// paired with Coming Up (Upcoming Release Dates + Up Next Queue) on the right.
+// Workflows and raw planner changes stay on their own tabs.
+const todayView = {
+  query: "",
+  root: null,
+  draw: null,
+  data: null,
+  jiraCards: new Map(),
+  checking: new Set(),
+  starting: new Set(),
+};
+
+const DEV_JIRA = new Set(["In Progress", "In Dev"]);
+const SHIP_JIRA = new Set(["Dev Done", "Ready for QA", "Ready for Release"]);
+const NEXT_JIRA = new Set(["To Do"]);
+
+function daysSinceIso(iso) {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  return Math.max(0, Math.floor((Date.now() - d.getTime()) / 86400000));
+}
+
+function todayTicketUrl(issue, rec) {
+  return (rec && (rec.url || (rec.plan && rec.plan.url)))
+    || timelineUrls.get(String(issue))
+    || releaseTicketUrl(issue, rec && rec.rel)
+    || null;
+}
+
+function todayDeadlineRank(deadline, flag) {
+  if (flag === "overdue") return 0;
+  if (flag === "due today") return 1;
+  if (flag) return 2;
+  return deadline ? 3 : 4;
+}
+
+function todayReadiness(rec) {
+  const status = rec.status;
+  const plan = rec.plan;
+  const guardRow = rec.guardRow;
+  if (plan && plan.state === "late") return ["Late", "bad"];
+  if (guardRow && guardRow.level === "missing") return ["Missing PR", "bad"];
+  if (rec.cov && rec.cov.state === "dropped") return ["Dropped", "bad"];
+  if (status && status.release_state === "qa blocked") return ["QA blocked", "bad"];
+  if (status && status.release_state === "live") return ["Live", "ok"];
+  if (status && status.qa_approved) return ["Ready", "ok"];
+  if ((rec.card && rec.card.status === "On QA") || (status && status.release_state === "in qa")) return ["On QA", "warn"];
+  if (guardRow && guardRow.level === "warn") return ["PR open", "warn"];
+  return ["Dev", ""];
+}
+
+function buildTodayModel(data) {
+  const empty = { inDev: [], readyToShip: [], onQa: [], roadmap: [], upNext: [], checkouts: [] };
+  if (!data) return empty;
+
+  const checkouts = (data.context && data.context.checkouts) || [];
+  const activity = (data.context && data.context.activity) || {};
+  const jiraCards = (data.jira && data.jira.cards) || [];
+  const workflowsList = (data.workflows && data.workflows.workflows) || [];
+  const wfById = new Map(workflowsList.map((w) => [String(w.issue), w]));
+  const covReport = data.coverage && data.coverage.report;
+  const relReport = data.releases && data.releases.report;
+  const periods = (data.planner && data.planner.periods) || {};
+
+  const cardsById = new Map(jiraCards.map((c) => [String(c.issue_number), c]));
+  const plannerById = new Map();
+  const plannerOrder = new Map();
+  let pIdx = 0;
+  for (const key of ["now", "next", "commingup"]) {
+    const period = periods[key];
+    if (!period) continue;
+    for (const t of period.tasks || []) {
+      const id = String(t.issue_number);
+      if (!plannerById.has(id)) {
+        plannerById.set(id, { ...t, periodKey: key, periodLabel: period.label || key });
+        plannerOrder.set(id, pIdx++);
+      }
+    }
+  }
+  const covById = new Map(((covReport && covReport.tickets) || []).map((t) => [String(t.issue), t]));
+  const relById = new Map(((relReport && relReport.tickets) || []).map((t) => [String(t.issue), t]));
+  const relIgnoredById = new Map(((relReport && relReport.ignored) || []).map((t) => [String(t.issue), t]));
+  const checkoutByIssue = new Map();
+  for (const co of checkouts) {
+    if (co.issue_id) {
+      const list = checkoutByIssue.get(String(co.issue_id)) || [];
+      list.push(co);
+      checkoutByIssue.set(String(co.issue_id), list);
+    }
+  }
+
+  // QA server vs Jira sync map (from Releases report).
+  const qaDiffs = new Map(); // issue -> [{ repo, why }]
+  if (relReport) {
+    const sync = qaJiraSync(relReport);
+    for (const [repo, s] of sync) {
+      for (const issue of s.behindQa) {
+        const list = qaDiffs.get(String(issue)) || [];
+        list.push({ repo, why: `In ${s.release.tag}, Jira still before ${JIRA_ON_QA}` });
+        qaDiffs.set(String(issue), list);
+      }
+      for (const issue of s.notListed) {
+        const list = qaDiffs.get(String(issue)) || [];
+        list.push({ repo, why: `Jira says ${JIRA_ON_QA}, not listed in ${s.release.tag}` });
+        qaDiffs.set(String(issue), list);
+      }
+    }
+  }
+
+  // Collect all candidate issue IDs.
+  const allIds = new Set([
+    ...cardsById.keys(),
+    ...plannerById.keys(),
+    ...checkoutByIssue.keys(),
+    ...qaDiffs.keys(),
+  ]);
+  if (cache.guard && cache.guard.rows) {
+    for (const id of cache.guard.rows.keys()) allIds.add(String(id));
+  }
+  for (const [id, t] of covById) {
+    if (coverageAttention(t)) allIds.add(id);
+  }
+  for (const [id, t] of relById) {
+    if (noteAttention(t) || planChecks(t).length || (t.plan && !PLAN_DONE.includes(t.plan.state))) allIds.add(id);
+  }
+
+  const recordFor = (issue) => {
+    const card = cardsById.get(issue) || null;
+    const planTask = plannerById.get(issue) || null;
+    const cov = covById.get(issue) || null;
+    const rel = relById.get(issue) || null;
+    const relAny = rel || relIgnoredById.get(issue) || null;
+    const status = cache.statuses.get(issue) || (relAny && relAny.timeline) || (cov && cov.timeline) || null;
+    const baseGuard = (cache.guard && cache.guard.rows && cache.guard.rows.get(issue)) || null;
+    const guardRow = baseGuard ? withLivePrs(baseGuard) : null;
+    const act = activity[issue] || null;
+    const cos = checkoutByIssue.get(issue) || [];
+    const diffs = qaDiffs.get(issue) || [];
+    const title = (planTask && planTask.title) || (card && card.title) || (relAny && relAny.title)
+      || (cov && cov.title) || (status && status.title) || (guardRow && guardRow.title) || "(no title)";
+    const url = (planTask && planTask.url) || (card && card.url) || (relAny && relAny.url) || (cov && cov.url) || null;
+    const deadline = (planTask && planTask.deadline) || (status && status.deadline) || null;
+    const deadlineFlag = (planTask && planTask.deadline_flag) || null;
+    const support = Boolean((planTask && planTask.support) || (card && card.support));
+    const plan = (rel && rel.plan) || (cov && cov.plan)
+      || (status && status.release_date ? { date: status.release_date, state: status.release_state === "live" ? "live" : status.qa_approved ? "ready" : status.release_state === "in qa" ? "on_qa" : status.release_state === "qa blocked" ? "blocked" : "dev" } : null);
+    const prChecks = guardRow ? guardRow.sections.flatMap((s) => s.checks.filter((c) => c.level === "missing" || c.level === "warn")) : [];
+    const branches = [];
+    for (const co of cos) if (co.branch) branches.push({ repo: co.repo, branch: co.branch, local: true, dirty: co.dirty, ahead: co.ahead });
+    if (cov && cov.repos) {
+      for (const [repo, row] of Object.entries(cov.repos)) {
+        for (const br of row.branches || []) {
+          if (!branches.some((b) => b.repo === repo && b.branch === br)) branches.push({ repo, branch: br, local: false });
+        }
+      }
+    }
+    const missingQaCommits = [];
+    const commitStats = [];
+    if (cov && cov.repos) {
+      for (const [repo, row] of Object.entries(cov.repos)) {
+        const missCount = Array.isArray(row.missing_qa) ? row.missing_qa.length : (Number(row.missing_qa) || 0);
+        if (missCount > 0) missingQaCommits.push({ repo, count: missCount });
+        if (row.total > 0) commitStats.push({ repo, total: row.total, onQa: row.on_qa || 0, onProd: row.on_prod || 0 });
+      }
+    }
+    // Cross-repo sync mismatch when a ticket touches both duell-admin and duell-pos.
+    let crossRepoNote = null;
+    if (guardRow) {
+      const activeSecs = (guardRow.sections || []).filter((s) => s.level !== "none" && s.level !== "unknown");
+      if (activeSecs.length >= 2) {
+        const secState = (s) => {
+          const prs = (s.checks || []).map((c) => todayLiveCheck(guardRow, c));
+          if (prs.some((c) => c.level === "missing")) return "missing PR";
+          if (prs.some((c) => c.pr && c.pr.state === "open")) return "PR open";
+          if (prs.some((c) => c.pr && c.pr.state === "merged")) return "merged";
+          return s.level === "ok" ? "ok" : null;
+        };
+        const states = activeSecs.map((s) => ({ repo: todayShortRepo(s.repo), state: secState(s) })).filter((x) => x.state);
+        if (states.length >= 2 && new Set(states.map((x) => x.state)).size > 1) {
+          crossRepoNote = states.map((x) => `${x.repo} ${x.state}`).join(" · ");
+        }
+      }
+    }
+    if (!crossRepoNote && commitStats.length >= 2) {
+      const qaState = (s) => (s.onProd === s.total ? "prod" : s.onQa === s.total ? "QA" : s.onQa > 0 ? "partial QA" : "dev");
+      const states = commitStats.map((s) => ({ repo: todayShortRepo(s.repo), state: qaState(s) }));
+      if (new Set(states.map((x) => x.state)).size > 1) {
+        crossRepoNote = states.map((x) => `${x.repo} ${x.state}`).join(" · ");
+      }
+    }
+    const drafts = (relAny && relAny.drafts) || [];
+    const covFlags = cov && !cov.ignored && coverageAttention(cov) ? (cov.flags || []) : [];
+    const covDropped = Boolean(cov && !cov.ignored && cov.state === "dropped");
+    const relFlags = rel && noteAttention(rel) ? (rel.flags || []).filter((f) => NOTE_LOUD.includes(f.level)) : [];
+    const pChecks = rel ? planChecks(rel) : [];
+    const wf = wfById.get(issue) || null;
+    const qaTags = [];
+    if (relAny && relAny.repos) {
+      for (const [repo, info] of Object.entries(relAny.repos)) {
+        if (info && info.state === "on_qa" && info.since && info.since.tag) {
+          qaTags.push({ repo, tag: info.since.tag });
+        }
+      }
+    }
+    const isClosedOrDone = (card && card.status === "Done") && !(guardRow && (guardRow.level === "missing" || guardRow.level === "warn")) && !diffs.length && !covDropped && !covFlags.length && !relFlags.length;
+    const isLiveQuiet = (status && status.release_state === "live") && !(guardRow && guardRow.level === "warn") && !diffs.length && !covDropped && !covFlags.length && !relFlags.length;
+    return {
+      issue, title, url, card, planTask, cov, rel, status, guardRow, prChecks, act, checkouts: cos, qaDiffs: diffs,
+      deadline, deadlineFlag, support, plan, branches, missingQaCommits, commitStats, crossRepoNote, drafts,
+      covFlags, covDropped, relFlags, planChecks: pChecks, wf, qaTags, isClosedOrDone, isLiveQuiet,
+    };
+  };
+
+  const inDev = [];
+  const readyToShip = [];
+  const onQa = [];
+  const placed = new Set();
+
+  // Pass 1: In Development (Jira In Progress / In Dev, checked-out branch, or Planner Now still in dev)
+  for (const id of allIds) {
+    const rec = recordFor(id);
+    if (rec.isClosedOrDone || rec.isLiveQuiet) continue;
+    const jiraCol = rec.card ? rec.card.status : null;
+    const inDevJira = jiraCol && DEV_JIRA.has(jiraCol);
+    const hasCheckout = rec.checkouts.length > 0;
+    const inDevNow = rec.planTask && rec.planTask.periodKey === "now"
+      && (!rec.status || rec.status.release_state === "before qa")
+      && (!jiraCol || (!SHIP_JIRA.has(jiraCol) && jiraCol !== "On QA" && jiraCol !== "Done"));
+    if (inDevJira || hasCheckout || inDevNow) {
+      inDev.push(rec);
+      placed.add(id);
+    }
+  }
+
+  // Pass 2: Ready to Ship / Release Action (once, not already in In Development)
+  for (const id of allIds) {
+    if (placed.has(id)) continue;
+    const rec = recordFor(id);
+    if (rec.isClosedOrDone || rec.isLiveQuiet) continue;
+    const jiraCol = rec.card ? rec.card.status : null;
+    const shipJira = jiraCol && SHIP_JIRA.has(jiraCol);
+    const qaApproved = Boolean(rec.status && rec.status.qa_approved && rec.status.release_state !== "live");
+    const hasPrAction = Boolean(rec.guardRow && (rec.guardRow.level === "missing" || rec.guardRow.level === "warn"));
+    const hasReleaseIssue = rec.qaDiffs.length > 0 || rec.covDropped || rec.covFlags.length > 0 || rec.relFlags.length > 0 || rec.planChecks.length > 0;
+    if (shipJira || qaApproved || hasPrAction || hasReleaseIssue) {
+      readyToShip.push(rec);
+      placed.add(id);
+    }
+  }
+
+  // Pass 3: On QA — Watch / Follow-Up (compact, not already placed above)
+  for (const id of allIds) {
+    if (placed.has(id)) continue;
+    const rec = recordFor(id);
+    if (rec.isClosedOrDone || rec.isLiveQuiet) continue;
+    const jiraCol = rec.card ? rec.card.status : null;
+    const st = rec.status && rec.status.release_state;
+    if (jiraCol === "On QA" || st === "in qa" || st === "qa blocked") {
+      onQa.push(rec);
+      placed.add(id);
+    }
+  }
+
+  // Sorting for Main Area
+  inDev.sort((a, b) => {
+    const aHot = a.checkouts.length ? 0 : (a.act && a.act.last_comment && a.act.last_comment.after_me) ? 1 : 2;
+    const bHot = b.checkouts.length ? 0 : (b.act && b.act.last_comment && b.act.last_comment.after_me) ? 1 : 2;
+    return aHot - bHot || todayDeadlineRank(a.deadline, a.deadlineFlag) - todayDeadlineRank(b.deadline, b.deadlineFlag)
+      || String(a.deadline || "9999").localeCompare(String(b.deadline || "9999"));
+  });
+
+  const shipUrgency = (r) => {
+    if (r.covDropped || (r.guardRow && r.guardRow.level === "missing")) return 0;
+    if (r.qaDiffs.length || r.relFlags.some((f) => f.level === "missing") || r.covFlags.some((f) => f.level === "missing")) return 1;
+    if (r.planChecks.length || (r.guardRow && r.guardRow.level === "warn")) return 2;
+    return 3;
+  };
+  readyToShip.sort((a, b) => shipUrgency(a) - shipUrgency(b) || String(a.deadline || "9999").localeCompare(String(b.deadline || "9999")));
+
+  const qaDays = (r) => {
+    if (r.rel && r.rel.repos) {
+      const ds = Object.values(r.rel.repos).map((x) => x.days_on_qa).filter((n) => typeof n === "number");
+      if (ds.length) return Math.max(...ds);
+    }
+    if (r.card && r.card.status === "On QA" && r.card.since) return daysSinceIso(r.card.since);
+    return null;
+  };
+  onQa.forEach((r) => { r.daysOnQa = qaDays(r); });
+  onQa.sort((a, b) => {
+    const ab = a.status && a.status.release_state === "qa blocked" ? 0 : 1;
+    const bb = b.status && b.status.release_state === "qa blocked" ? 0 : 1;
+    if (ab !== bb) return ab - bb;
+    const ar = a.act && a.act.last_comment && a.act.last_comment.after_me ? 0 : 1;
+    const br = b.act && b.act.last_comment && b.act.last_comment.after_me ? 0 : 1;
+    if (ar !== br) return ar - br;
+    return (b.daysOnQa ?? -1) - (a.daysOnQa ?? -1);
+  });
+
+  // Right Panel A: Upcoming Release Dates (Roadmap) — this week + next week only
+  // (Monday of this week through Sunday of next week), including dates with no task assigned to you.
+  const nowDay = new Date();
+  nowDay.setHours(0, 0, 0, 0);
+  const thisMon = new Date(nowDay);
+  thisMon.setDate(nowDay.getDate() - ((nowDay.getDay() + 6) % 7));
+  const nextMon = new Date(thisMon);
+  nextMon.setDate(thisMon.getDate() + 7);
+  const nextSun = new Date(thisMon);
+  nextSun.setDate(thisMon.getDate() + 13);
+  const isoDay = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  const startIso = isoDay(thisMon);
+  const nextMonIso = isoDay(nextMon);
+  const endIso = isoDay(nextSun);
+
+  const byDate = new Map();
+  for (const rd of (data.context && data.context.release_dates) || []) {
+    if (!rd || !rd.date || rd.date < startIso || rd.date > endIso) continue;
+    byDate.set(rd.date, { date: rd.date, teamTotal: rd.total || 0, items: [] });
+  }
+  for (const id of allIds) {
+    const rec = recordFor(id);
+    if (!rec.plan || !rec.plan.date || PLAN_DONE.includes(rec.plan.state)) continue;
+    if (rec.plan.date < startIso || rec.plan.date > endIso) continue;
+    const entry = byDate.get(rec.plan.date) || { date: rec.plan.date, teamTotal: 0, items: [] };
+    entry.items.push(rec);
+    byDate.set(rec.plan.date, entry);
+  }
+  const roadmap = [...byDate.values()]
+    .sort((a, b) => a.date.localeCompare(b.date))
+    .map((entry) => ({
+      date: entry.date,
+      week: entry.date < nextMonIso ? "This week" : "Next week",
+      days: planDays({ date: entry.date }),
+      teamTotal: entry.teamTotal,
+      items: entry.items.sort((a, b) => Number(a.issue) - Number(b.issue)),
+    }));
+
+  // Right Panel B: Up Next Queue (Jira To Do + Planner Next not already in Main Area)
+  const upNext = [];
+  for (const id of allIds) {
+    if (placed.has(id)) continue;
+    const rec = recordFor(id);
+    if (rec.isClosedOrDone || rec.isLiveQuiet) continue;
+    const isTodo = rec.card && NEXT_JIRA.has(rec.card.status);
+    const isNext = rec.planTask && rec.planTask.periodKey === "next";
+    if (isTodo || isNext) upNext.push(rec);
+  }
+  upNext.sort((a, b) => {
+    const dr = todayDeadlineRank(a.deadline, a.deadlineFlag) - todayDeadlineRank(b.deadline, b.deadlineFlag);
+    if (dr !== 0) return dr;
+    const dc = String(a.deadline || "9999").localeCompare(String(b.deadline || "9999"));
+    if (dc !== 0) return dc;
+    if (a.support !== b.support) return a.support ? -1 : 1;
+    return (plannerOrder.get(a.issue) ?? 999) - (plannerOrder.get(b.issue) ?? 999);
+  });
+
+  return { inDev, readyToShip, onQa, roadmap, upNext, checkouts };
+}
+
+function todayMatches(rec, q) {
+  if (!q) return true;
+  const hay = [
+    rec.issue, rec.title,
+    rec.card && rec.card.status,
+    rec.status && rec.status.stage_status,
+    rec.wf && rec.wf.step_title,
+    rec.wf && rec.wf.status && rec.wf.status.label,
+    ...rec.qaTags.map((x) => x.tag),
+    ...rec.branches.map((b) => b.branch),
+    rec.act && rec.act.last_comment && rec.act.last_comment.by,
+    rec.act && rec.act.last_comment && rec.act.last_comment.body,
+    ...rec.qaDiffs.map((d) => d.why),
+    ...rec.relFlags.map((f) => f.text),
+    ...rec.covFlags.map((f) => f.text),
+  ].filter(Boolean).join(" ").toLowerCase();
+  return hay.includes(q);
+}
+
+function todayStage(status) {
+  if (!status) return h("span", { class: "tdd-stage-plain st-unknown" }, "–");
+  const tone = STAGE_TONE[status.release_state] || "unknown";
+  const label = (status.stage_status || "").trim() || COVERAGE_STAGE[status.release_state] || status.release_state || "Unknown";
+  return h("span", { class: `tdd-stage-plain st-${tone}`, title: `Timeline release state: ${COVERAGE_STAGE[status.release_state] || status.release_state || "unknown"}` },
+    h("i", { class: "tdd-dot", "aria-hidden": "true" }), label);
+}
+
+function todayShortRepo(name) {
+  return String(name || "").replace(/^duell-/, "");
+}
+
+function todayPrHealth(health) {
+  if (!health) return null;
+  const items = [];
+  if (health.draft) items.push(["draft", "muted"]);
+  if (health.conflict) items.push(["conflict", "bad"]);
+  if (health.checks === "failed") items.push(["CI failed", "bad"]);
+  else if (health.checks === "pending") items.push(["CI pending", "warn"]);
+  if (health.review === "changes_requested") items.push(["changes req.", "bad"]);
+  else if (health.review === "approved") items.push(["approved", "ok"]);
+  if (!items.length) return null;
+  return h("span", { class: "tdd-pr-health" }, items.map(([text, tone]) =>
+    h("span", { class: `tdd-hp ${tone}` }, text)));
+}
+
+function todayLiveCheck(row, check) {
+  const key = openPrKey(check.repo, row.issue_id, check.base);
+  const merged = openPrs.merged.get(key);
+  if (merged && (!check.pr || check.pr.number === merged.number || check.pr.state === "open")) {
+    return { ...check, level: "ok", can_create: false, pr: { number: merged.number, url: merged.url, state: "merged" } };
+  }
+  if (openPrs.closed.has(key) && check.pr && check.pr.state === "open") {
+    return { ...check, level: "missing", can_create: !check.no_branch, pr: null };
+  }
+  const live = openPrs.map.get(key);
+  if (live && (!check.pr || check.pr.state === "open")) {
+    return {
+      ...check,
+      level: check.pr ? check.level : "warn",
+      can_create: false,
+      pr: { number: live.number, url: live.url, state: "open", health: live.health || null },
+    };
+  }
+  return check;
+}
+
+function todayPrItem(row, rawCheck, title, onChange) {
+  const check = todayLiveCheck(row, rawCheck);
+  const key = openPrKey(check.repo, row.issue_id, check.base);
+  const pr = check.pr;
+  const target = ENV_LABEL[check.base] || check.base;
+  const mark = check.level === "ok" ? "✓" : check.level === "warn" ? "!" : "✕";
+  const link = pr && pr.url && /^https:\/\//.test(pr.url)
+    ? h("a", { class: "tdd-pr-link", href: pr.url, target: "_blank", rel: "noopener noreferrer" }, `#${pr.number} ↗`)
+    : pr && pr.number ? h("span", { class: "tdd-pr-link" }, `#${pr.number}`) : null;
+  const state = pr
+    ? (pr.state === "merged" ? "merged" : "open")
+    : (check.no_branch ? "no branch" : "missing");
+  const busy = openPrs.refreshing.has(key);
+  const refresh = pr && pr.state === "open" && pr.number
+    ? h("button", { type: "button", class: "pr-refresh tdd-pr-refresh", disabled: busy,
+      title: `Refresh PR #${pr.number} from GitHub`,
+      onclick: () => refreshPrStatus(check.repo, row.issue_id, check.base, pr.number) },
+      busy ? spinner() : "↻")
+    : null;
+  const create = check.can_create && !openPrs.loaded
+    ? h("span", { class: "tdd-muted" }, "checking…")
+    : check.can_create
+      ? h("button", { type: "button", class: "btn small tdd-create-btn",
+        title: `Create PR in ${check.repo} into ${check.base}`,
+        onclick: async (e) => {
+          e.target.disabled = true;
+          const made = await createPr(check.repo, row.issue_id, title || row.title, check.base);
+          e.target.disabled = false;
+          if (made) { await refreshOpenPrs(); await onChange(); }
+        } }, `Create ${target} PR`)
+      : null;
+  return h("div", { class: `tdd-pr ${check.level}`, title: `${check.repo} (${check.base}): ${check.message}` },
+    h("span", { class: `tdd-pr-mark ${check.level}` }, mark),
+    h("span", { class: "tdd-pr-repo" }, todayShortRepo(check.repo)),
+    link || h("span", { class: "tdd-pr-state" }, state),
+    link ? h("span", { class: "tdd-muted" }, `${target} · ${state}`) : h("span", { class: "tdd-muted" }, target),
+    pr && pr.state === "open" ? todayPrHealth(pr.health) : null,
+    refresh,
+    create);
+}
+
+function todayCommentLine(rec, compact = false) {
+  const lc = rec.act && rec.act.last_comment;
+  if (!lc) return compact ? h("span", { class: "tdd-muted" }, "No comments yet") : null;
+  const hot = Boolean(lc.after_me);
+  const waiting = Boolean(lc.is_me);
+  const text = (lc.body || "").replace(/\*\*|__|`/g, "").replace(/\s+/g, " ").trim();
+  return h("div", { class: `tdd-comment${hot ? " hot" : ""}${compact ? " compact" : ""}` },
+    hot ? h("span", { class: "tdd-tag warn", title: "Commented after your last comment or commit" }, "Replied") : null,
+    waiting ? h("span", { class: "tdd-waiting", title: "Your comment is the latest — waiting on a reply" }, `Waiting ${ago(lc.at).replace(/\s+ago$/, "")}`) : null,
+    h("span", { class: "tdd-comment-by" }, lc.by),
+    h("span", { class: "tdd-comment-when" }, ago(lc.at)),
+    text ? h("span", { class: "tdd-comment-text", title: text }, text) : null);
+}
+
+function todayStatusCells(rec, { compact = false } = {}) {
+  const ls = rec.act && rec.act.last_stage;
+  const stageTitle = ls ? `${ls.by} · ${ago(ls.at)}${ls.from ? ` (${ls.from} → ${ls.to})` : ""}` : null;
+  return [
+    h("div", { class: "tdd-cell-tl", title: compact ? stageTitle : null },
+      todayStage(rec.status),
+      rec.status && rec.status.stages ? h("div", { class: "tdd-rail-wrap" }, rail(rec.status)) : null,
+      !compact && ls ? h("span", { class: "tdd-stage-who", title: ls.from ? `${ls.from} → ${ls.to}` : ls.to },
+        `${ls.by} · ${ago(ls.at)}`) : null),
+    h("div", { class: "tdd-cell-jira" }, jiraColumns.length ? jiraStatusCell({ issue_number: rec.issue }) : h("span", { class: "tdd-muted" }, "–")),
+  ];
+}
+
+function todayWorkflowLink(wf) {
+  if (!wf) return null;
+  const code = wf.status && wf.status.code;
+  const tone = (code === "attention" || code === "needs_you") ? "warn" : code === "running" ? "live" : code === "done" ? "ok" : "";
+  const label = wf.status && wf.status.short ? wf.status.short : wf.step_title;
+  const title = `Workflow: ${wf.step_title} — ${(wf.status && wf.status.label) || wf.state}`
+    + (wf.newest_signal && wf.newest_signal.text ? ` · ${wf.newest_signal.text}` : "");
+  return h("a", { class: `tdd-wf ${tone}`, href: `#/workflows/${wf.issue}`, title },
+    "WF: ", label);
+}
+
+function todayTaskMeta(rec, { includeQaTags = false } = {}) {
+  const bits = [];
+  if (rec.deadline) {
+    const tone = rec.deadlineFlag === "overdue" ? "bad" : rec.deadlineFlag ? "warn" : "";
+    bits.push(h("span", { class: `tdd-meta-item ${tone}`, title: niceDate(rec.deadline) },
+      `Due ${countdown(rec.deadline) || niceDate(rec.deadline, false)}`));
+  }
+  if (rec.planTask && rec.planTask.periodLabel) {
+    bits.push(h("span", { class: "tdd-meta-item" }, rec.planTask.periodLabel));
+  }
+  if (rec.plan && rec.plan.date) {
+    const tone = rec.plan.state === "late" ? "bad" : rec.plan.soon ? "warn" : "";
+    bits.push(h("span", { class: `tdd-meta-item ${tone}` }, `Release ${planDate(rec.plan.date)}`));
+  }
+  if (includeQaTags && rec.qaTags.length) {
+    for (const x of rec.qaTags) {
+      bits.push(h("span", { class: "tdd-meta-item", title: `Currently in ${x.repo} QA release ${x.tag}` },
+        `${todayShortRepo(x.repo)} ${x.tag}`));
+    }
+  }
+  if (rec.commitStats && rec.commitStats.length) {
+    for (const s of rec.commitStats) {
+      const qaText = `${s.onQa}/${s.total}`;
+      const prodText = `${s.onProd}/${s.total}`;
+      const tone = s.onQa < s.total && rec.status && rec.status.release_state !== "before qa" ? "warn" : (s.onProd === s.total ? "ok" : "");
+      bits.push(h("span", { class: `tdd-meta-item ${tone}`, title: `${s.repo} commits: ${s.onQa} of ${s.total} on QA, ${s.onProd} of ${s.total} on production` },
+        `${todayShortRepo(s.repo)} QA ${qaText} · Prod ${prodText}`));
+    }
+  }
+  if (rec.crossRepoNote) {
+    bits.push(h("span", { class: "tdd-meta-item warn", title: "Cross-repo sync: duell-admin and duell-pos are at different states" },
+      `Sync: ${rec.crossRepoNote}`));
+  }
+  if (rec.drafts && rec.drafts.length) {
+    for (const d of rec.drafts) {
+      bits.push(h("span", { class: "tdd-meta-item live", title: `Listed in GitHub draft release ${d.tag} (${d.repo})` },
+        `In draft ${d.tag}`));
+    }
+  }
+  if (rec.card && rec.card.pr_created) {
+    bits.push(h("span", { class: "tdd-meta-item ok" }, "✓ PR on Jira"));
+  }
+  if (rec.act && rec.act.last_commit && rec.act.last_commit.at) {
+    bits.push(h("span", { class: "tdd-meta-item", title: `Last watched commit by ${rec.act.last_commit.by}` },
+      `Commit ${ago(rec.act.last_commit.at)}`));
+  }
+  const wfEl = todayWorkflowLink(rec.wf);
+  if (wfEl) bits.push(wfEl);
+  if (!bits.length) return null;
+  const out = [];
+  bits.forEach((el, i) => {
+    if (i > 0) out.push(h("span", { class: "tdd-meta-sep", "aria-hidden": "true" }, "·"));
+    out.push(el);
+  });
+  return h("div", { class: "tdd-meta" }, out);
+}
+
+function todayRepoProblems(rec) {
+  const parts = [];
+  for (const co of rec.checkouts) {
+    const issues = [];
+    if (co.dirty) issues.push(`${co.dirty} uncommitted ${co.dirty === 1 ? "file" : "files"}`);
+    if (co.ahead) issues.push(`${co.ahead} unpushed ${co.ahead === 1 ? "commit" : "commits"}`);
+    if (co.behind) issues.push(`${co.behind} behind origin`);
+    if (issues.length) {
+      parts.push(h("span", { class: "tdd-prob warn" },
+        h("span", { class: "tdd-prob-repo" }, todayShortRepo(co.repo)),
+        issues.join(" · ")));
+    }
+  }
+  for (const m of rec.missingQaCommits) {
+    parts.push(h("span", { class: "tdd-prob warn" },
+      h("span", { class: "tdd-prob-repo" }, todayShortRepo(m.repo)),
+      `${m.count} ${m.count === 1 ? "commit" : "commits"} not on QA`));
+  }
+  if (!parts.length) return null;
+  return h("div", { class: "tdd-probs" }, parts);
+}
+
+function renderDevRow(rec, onChange) {
+  const url = todayTicketUrl(rec.issue, rec);
+  const hot = Boolean(rec.act && rec.act.last_comment && rec.act.last_comment.after_me);
+  const prs = [];
+  if (rec.guardRow) {
+    for (const section of rec.guardRow.sections || []) {
+      if (section.level === "none" || section.level === "unknown") continue;
+      for (const c of section.checks || []) prs.push(todayPrItem(rec.guardRow, c, rec.title, onChange));
+    }
+  }
+  return h("li", { class: `tdd-row tdd-row-dev${rec.checkouts.length ? " current" : ""}${hot ? " hot" : ""}` },
+    h("div", { class: "tdd-cell-task" },
+      h("div", { class: "tdd-title-line" },
+        h("a", { class: "tdd-issue", href: `#/task/${rec.issue}` }, `#${rec.issue}`),
+        h("a", { class: "tdd-title", href: `#/task/${rec.issue}` }, rec.title),
+        openInTimeline(rec.issue, url),
+        rec.support ? h("span", { class: "tdd-tag support", title: "Support task" }, "Support") : null,
+        rec.checkouts.length ? h("span", { class: "tdd-tag live", title: "Checked out on this machine right now" }, "Active") : null),
+      todayTaskMeta(rec),
+      todayRepoProblems(rec),
+      todayCommentLine(rec)),
+    ...todayStatusCells(rec),
+    h("div", { class: "tdd-cell-prs" }, prs.length ? prs : h("span", { class: "tdd-muted" }, "No PRs yet")));
+}
+
+function renderShipRow(rec, onChange) {
+  const url = todayTicketUrl(rec.issue, rec);
+  const actions = [];
+  if (rec.guardRow) {
+    for (const c of rec.prChecks) actions.push(todayPrItem(rec.guardRow, c, rec.title, onChange));
+  }
+  const issues = [];
+  if (rec.covDropped) {
+    issues.push(h("div", { class: "tdd-issue-line bad" },
+      h("span", { class: "tdd-pr-mark missing" }, "✕"),
+      h("span", {}, "Commit previously on QA or prod is gone"),
+      h("a", { href: "#/coverage", class: "tdd-jump" }, "Coverage →")));
+  }
+  for (const d of rec.qaDiffs) {
+    issues.push(h("div", { class: "tdd-issue-line bad" },
+      h("span", { class: "tdd-pr-mark missing" }, "!"),
+      h("span", { class: "tdd-pr-repo" }, todayShortRepo(d.repo)),
+      h("span", {}, d.why),
+      h("a", { href: "#/releases", class: "tdd-jump" }, "Releases →")));
+  }
+  for (const f of rec.relFlags) {
+    issues.push(h("div", { class: `tdd-issue-line ${f.level === "missing" ? "bad" : "warn"}` },
+      h("span", { class: `tdd-pr-mark ${f.level === "missing" ? "missing" : "warn"}` }, f.level === "missing" ? "✕" : "!"),
+      h("span", {}, f.text),
+      h("a", { href: "#/releases", class: "tdd-jump" }, "Releases →")));
+  }
+  for (const f of rec.covFlags) {
+    issues.push(h("div", { class: `tdd-issue-line ${f.level === "missing" ? "bad" : "warn"}` },
+      h("span", { class: `tdd-pr-mark ${f.level === "missing" ? "missing" : "warn"}` }, f.level === "missing" ? "✕" : "!"),
+      h("span", {}, f.text),
+      h("a", { href: "#/coverage", class: "tdd-jump" }, "Coverage →")));
+  }
+  for (const msg of rec.planChecks) {
+    issues.push(h("div", { class: "tdd-issue-line warn" },
+      h("span", { class: "tdd-pr-mark warn" }, "!"),
+      h("span", {}, msg)));
+  }
+  const urgent = rec.covDropped || (rec.guardRow && rec.guardRow.level === "missing") || rec.qaDiffs.length > 0
+    || rec.relFlags.some((f) => f.level === "missing") || rec.covFlags.some((f) => f.level === "missing");
+  return h("li", { class: `tdd-row tdd-row-ship ${urgent ? "urgent" : "warn"}` },
+    h("div", { class: "tdd-cell-task" },
+      h("div", { class: "tdd-title-line" },
+        h("a", { class: "tdd-issue", href: `#/task/${rec.issue}` }, `#${rec.issue}`),
+        h("a", { class: "tdd-title", href: `#/task/${rec.issue}` }, rec.title),
+        openInTimeline(rec.issue, url),
+        rec.support ? h("span", { class: "tdd-tag support" }, "Support") : null),
+      todayTaskMeta(rec, { includeQaTags: true }),
+      todayRepoProblems(rec),
+      issues.length ? h("div", { class: "tdd-issues" }, issues) : null,
+      todayCommentLine(rec)),
+    ...todayStatusCells(rec),
+    h("div", { class: "tdd-cell-action" }, actions.length ? actions : h("span", { class: "tdd-muted" }, "Update Jira / Timeline")));
+}
+
+function renderQaRow(rec) {
+  const url = todayTicketUrl(rec.issue, rec);
+  const blocked = Boolean(rec.status && rec.status.release_state === "qa blocked");
+  const hot = Boolean(rec.act && rec.act.last_comment && rec.act.last_comment.after_me);
+  const prs = [];
+  if (rec.guardRow) {
+    for (const section of rec.guardRow.sections || []) {
+      if (section.level === "none" || section.level === "unknown") continue;
+      for (const c of section.checks || []) if (c.pr) prs.push(c);
+    }
+  }
+  const sub = [];
+  for (const raw of prs) {
+    const c = todayLiveCheck(rec.guardRow, raw);
+    sub.push(h("span", { class: "tdd-qa-pr" },
+      h("span", { class: "tdd-prob-repo" }, todayShortRepo(c.repo)),
+      c.pr && c.pr.url ? h("a", { class: "tdd-pr-link", href: c.pr.url, target: "_blank", rel: "noopener noreferrer" }, `#${c.pr.number} ↗`) : (c.pr ? `#${c.pr.number}` : null),
+      c.pr && c.pr.state === "open" ? todayPrHealth(c.pr.health) : null));
+  }
+  if (rec.crossRepoNote) {
+    sub.push(h("span", { class: "tdd-meta-item warn" }, `Sync: ${rec.crossRepoNote}`));
+  }
+  if (rec.drafts && rec.drafts.length) {
+    for (const d of rec.drafts) sub.push(h("span", { class: "tdd-meta-item live" }, `In draft ${d.tag}`));
+  }
+  const wfEl = todayWorkflowLink(rec.wf);
+  if (wfEl) sub.push(wfEl);
+  const subLine = sub.length ? h("div", { class: "tdd-qa-sub" }, sub.flatMap((el, i) => (i > 0 ? [h("span", { class: "tdd-meta-sep" }, "·"), el] : [el]))) : null;
+  return h("li", { class: `tdd-row tdd-row-qa${blocked ? " blocked" : ""}${hot ? " hot" : ""}` },
+    h("div", { class: "tdd-cell-task" },
+      h("div", { class: "tdd-title-line" },
+        h("a", { class: "tdd-issue", href: `#/task/${rec.issue}` }, `#${rec.issue}`),
+        h("a", { class: "tdd-title", href: `#/task/${rec.issue}` }, rec.title),
+        openInTimeline(rec.issue, url),
+        rec.support ? h("span", { class: "tdd-tag support" }, "S") : null,
+        blocked ? h("span", { class: "tdd-tag bad" }, "Blocked") : null),
+      subLine),
+    h("div", { class: "tdd-cell-comment" }, todayCommentLine(rec, true)),
+    ...todayStatusCells(rec, { compact: true }));
+}
+
+async function startTodayTask(rec, onReload) {
+  if (todayView.starting.has(rec.issue)) return;
+  todayView.starting.add(rec.issue);
+  if (todayView.draw) todayView.draw();
+  try {
+    if (rec.card) {
+      await postJson(`/api/jira/cards/${encodeURIComponent(rec.issue)}/move`, { status: "In Progress" });
+    } else {
+      await postJson("/api/jira/cards", { issue: rec.issue, status: "In Progress" });
+    }
+    toast(`#${rec.issue} moved to In Progress.`);
+    await onReload(false);
+    document.dispatchEvent(new CustomEvent("jira-status", { detail: { issue: rec.issue, status: "In Progress" } }));
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    todayView.starting.delete(rec.issue);
+    if (todayView.draw) todayView.draw();
+  }
+}
+
+async function triggerTodayBuild(key, redraw) {
+  if (todayView.checking.has(key)) return;
+  todayView.checking.add(key);
+  redraw();
+  try {
+    if (key === "coverage") {
+      const r = await api("/api/coverage", { method: "POST", headers: { "X-Timeline-Desk": "1" } });
+      if (todayView.data) todayView.data.coverage = r;
+    } else if (key === "releases") {
+      const r = await api("/api/releases", { method: "POST", headers: { "X-Timeline-Desk": "1" } });
+      if (todayView.data) {
+        todayView.data.releases = r;
+        if (r.report && r.report.ticket_url) releasesView.ticketUrl = r.report.ticket_url;
+      }
+    } else if (key === "guard") {
+      await refreshGuard(false);
+    }
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    todayView.checking.delete(key);
+    redraw();
+  }
+}
+
+function renderToday(root, onReload) {
+  const model = buildTodayModel(todayView.data);
+  const q = todayView.query.trim().toLowerCase();
+  const inDev = model.inDev.filter((r) => todayMatches(r, q));
+  const readyToShip = model.readyToShip.filter((r) => todayMatches(r, q));
+  const onQa = model.onQa.filter((r) => todayMatches(r, q));
+  const upNext = model.upNext.filter((r) => todayMatches(r, q));
+  const roadmap = model.roadmap
+    .map((g) => ({ ...g, items: g.items.filter((r) => todayMatches(r, q)) }))
+    .filter((g) => g.items.length || (!q && g.teamTotal > 0));
+
+  const missingPrCount = model.readyToShip.filter((r) => r.guardRow && r.guardRow.level === "missing").length;
+  const blockedQaCount = model.onQa.filter((r) => r.status && r.status.release_state === "qa blocked").length;
+  const repliesCount = [...model.inDev, ...model.readyToShip, ...model.onQa]
+    .filter((r) => r.act && r.act.last_comment && r.act.last_comment.after_me).length;
+  const overdueNextCount = model.upNext.filter((r) => r.deadlineFlag === "overdue" || r.deadlineFlag === "due today").length;
+  const checkedOutCount = model.inDev.filter((r) => r.checkouts.length).length;
+
+  const today = new Date().toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" });
+  const search = h("input", {
+    type: "search", class: "tdd-search", value: todayView.query,
+    placeholder: "Search #id, title, branch, comment…", "aria-label": "Search Today dashboard",
+  });
+  search.addEventListener("input", () => {
+    todayView.query = search.value;
+    const pos = search.selectionStart;
+    renderToday(root, onReload);
+    const next = root.querySelector(".tdd-search");
+    if (next) { next.focus(); if (pos !== null) next.setSelectionRange(pos, pos); }
+  });
+  search.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && search.value) { todayView.query = ""; renderToday(root, onReload); }
+  });
+
+  const unbuilt = [
+    !(todayView.data && todayView.data.coverage && todayView.data.coverage.report) ? ["coverage", "Coverage"] : null,
+    !(todayView.data && todayView.data.releases && todayView.data.releases.report) ? ["releases", "Releases"] : null,
+    !cache.guard ? ["guard", "PR check"] : null,
+  ].filter(Boolean);
+
+  const header = h("div", { class: "tdd-head" },
+    h("div", { class: "tdd-head-left" },
+      h("h2", {}, "Today"),
+      h("span", { class: "tdd-date" }, today)),
+    h("div", { class: "tdd-head-right" },
+      unbuilt.map(([key, label]) => {
+        const busy = todayView.checking.has(key);
+        return h("button", {
+          type: "button", class: "btn ghost small", disabled: busy,
+          onclick: () => triggerTodayBuild(key, () => renderToday(root, onReload)),
+        }, busy ? [spinner(), ` ${label}…`] : `Check ${label}`);
+      }),
+      search,
+      h("button", { type: "button", class: "btn ghost small", onclick: () => onReload(true) }, "Reload")));
+
+  const jumpTo = (id) => {
+    const el = root.querySelector(`#${id}`);
+    if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+
+  // Top KPI strip (5 crisp dashboard metric tiles)
+  const kpi = (value, label, sub, tone, targetId) => h("button", {
+    type: "button", class: `tdd-kpi ${tone || ""}`,
+    onclick: () => jumpTo(targetId),
+  },
+    h("span", { class: "tdd-kpi-val" }, value),
+    h("span", { class: "tdd-kpi-meta" },
+      h("strong", {}, label),
+      h("small", {}, sub)));
+
+  const kpis = h("section", { class: "tdd-kpis", "aria-label": "Development overview" },
+    kpi(model.inDev.length, "In Development", checkedOutCount ? `${checkedOutCount} checked out locally` : "active tasks", "accent", "tdd-sec-dev"),
+    kpi(model.readyToShip.length, "Ship & Action", missingPrCount ? `${missingPrCount} missing PR` : (model.readyToShip.length ? "review or update" : "all clear"), model.readyToShip.length ? "bad" : "ok", "tdd-sec-ship"),
+    kpi(model.onQa.length, "On QA", blockedQaCount ? `${blockedQaCount} blocked` : "watching", blockedQaCount ? "bad" : "neutral", "tdd-sec-qa"),
+    kpi(repliesCount, "Replies Waiting", repliesCount ? "commented after you" : "caught up", repliesCount ? "warn" : "ok", "tdd-sec-qa"),
+    kpi(model.upNext.length, "To Do & Next", overdueNextCount ? `${overdueNextCount} due / overdue` : "not started yet", overdueNextCount ? "warn" : "neutral", "tdd-sec-next"));
+
+  // Sleek 2-card local workspace strip (duell-admin & duell-pos)
+  const checkoutCards = model.checkouts.filter((co) => !co.missing && !co.error).map((co) => {
+    const statusParts = [];
+    if (co.dirty > 0) statusParts.push(`${co.dirty} uncommitted`);
+    if (co.ahead > 0) statusParts.push(`${co.ahead} unpushed`);
+    if (co.behind > 0) statusParts.push(`${co.behind} behind`);
+    const isWarn = co.dirty > 0 || co.ahead > 0;
+    const statusText = statusParts.length ? statusParts.join(" · ") : "clean";
+    const branch = co.branch || "detached HEAD";
+    return h("div", { class: `tdd-co-card${isWarn ? " warn" : ""}` },
+      h("span", { class: "tdd-co-repo" }, co.repo),
+      co.issue_id
+        ? h("a", { class: "tdd-co-branch", href: `#/task/${co.issue_id}`, title: `Open task #${co.issue_id}` }, branch)
+        : h("code", { class: "tdd-co-branch" }, branch),
+      h("span", { class: `tdd-co-state ${isWarn ? "warn" : "ok"}` },
+        h("i", { class: "tdd-dot", "aria-hidden": "true" }), statusText));
+  });
+
+  const panel = (id, cls, title, count, cols, body, emptyText, subHint = null) => h("section", { class: `tdd-panel ${cls}`, id },
+    h("header", { class: "tdd-panel-head" },
+      h("h3", {}, title),
+      subHint ? h("span", { class: "tdd-head-hint" }, subHint) : null,
+      h("span", { class: "tdd-count" }, count)),
+    count && cols ? h("div", { class: `tdd-cols ${cls}` }, cols.map((c) => h("span", {}, c))) : null,
+    count ? body : h("p", { class: "tdd-empty" }, emptyText));
+
+  const mainCol = h("div", { class: "tdd-col-main" },
+    panel("tdd-sec-dev", "dev", "Active Development", inDev.length,
+      ["Task & Context", "Timeline", "Jira", "Code & PRs"],
+      h("ul", { class: "tdd-rows" }, inDev.map((r) => renderDevRow(r, () => onReload(false)))),
+      q ? "No matching tickets in development." : "Nothing actively in development right now."),
+    panel("tdd-sec-ship", "ship", "Ready to Ship / Release Action", readyToShip.length,
+      ["Task & Context", "Timeline", "Jira", "Action"],
+      h("ul", { class: "tdd-rows" }, readyToShip.map((r) => renderShipRow(r, () => onReload(false)))),
+      q ? "No matching tickets need action." : "All shipping and release checks are clear."),
+    panel("tdd-sec-qa", "qa", "On QA — Watch & Follow-Up", onQa.length,
+      ["Task", "Latest Comment", "Timeline", "Jira"],
+      h("ul", { class: "tdd-rows" }, onQa.map(renderQaRow)),
+      q ? "No matching tickets on QA." : "Nothing currently on QA."));
+
+  const roadmapBody = h("div", { class: "tdd-roadmap" }, roadmap.flatMap((g, i) => {
+    const showWeek = i === 0 || roadmap[i - 1].week !== g.week;
+    return [
+      showWeek ? h("div", { class: "tdd-rm-week" }, g.week) : null,
+      h("div", { class: "tdd-rm-group" },
+        h("div", { class: `tdd-rm-date${g.days !== null && g.days < 0 ? " late" : g.days !== null && g.days <= 3 ? " soon" : ""}` },
+          h("strong", {}, planDate(g.date, { weekday: "short", day: "numeric", month: "short" })),
+          g.days !== null ? h("span", {}, planWhen(g.days)) : null),
+        g.items.length
+          ? h("ul", { class: "tdd-rm-list" }, g.items.map((r) => {
+            const [label, tone] = todayReadiness(r);
+            return h("li", { class: "tdd-rm-item" },
+              h("a", { class: "tdd-issue", href: `#/task/${r.issue}` }, `#${r.issue}`),
+              h("a", { class: "tdd-title", href: `#/task/${r.issue}` }, r.title),
+              h("span", { class: `tdd-rm-state ${tone || "neutral"}` }, label));
+          }))
+          : h("p", { class: "tdd-rm-empty" },
+            `No task assigned to you${g.teamTotal ? ` · ${g.teamTotal} team ${g.teamTotal === 1 ? "task" : "tasks"} scheduled` : ""}`),
+        g.items.length && g.teamTotal > g.items.length
+          ? h("p", { class: "tdd-rm-more" }, `+${g.teamTotal - g.items.length} other team ${g.teamTotal - g.items.length === 1 ? "task" : "tasks"}`)
+          : null),
+    ];
+  }));
+
+  const upNextBody = h("ul", { class: "tdd-rows" }, upNext.map((r) => {
+    const busy = todayView.starting.has(r.issue);
+    const meta = [];
+    if (r.status && r.status.stage_status) meta.push(r.status.stage_status);
+    meta.push(r.card ? r.card.status : r.planTask ? r.planTask.periodLabel : "");
+    if (r.deadline) meta.push(`Due ${countdown(r.deadline) || niceDate(r.deadline, false)}`);
+    if (r.plan && r.plan.date) meta.push(`Release ${planDate(r.plan.date)}`);
+    const wfEl = todayWorkflowLink(r.wf);
+    return h("li", { class: "tdd-next-row" },
+      h("div", { class: "tdd-next-main" },
+        h("div", { class: "tdd-title-line" },
+          h("a", { class: "tdd-issue", href: `#/task/${r.issue}` }, `#${r.issue}`),
+          h("a", { class: "tdd-title", href: `#/task/${r.issue}` }, r.title),
+          r.support ? h("span", { class: "tdd-tag support" }, "S") : null),
+        h("div", { class: `tdd-next-meta${r.deadlineFlag === "overdue" ? " bad" : r.deadlineFlag ? " warn" : ""}` },
+          meta.filter(Boolean).join(" · "),
+          wfEl ? [" · ", wfEl] : null)),
+      jiraColumns.length ? h("button", {
+        type: "button", class: "btn ghost small tdd-start-btn", disabled: busy,
+        title: r.card ? "Move this Jira card to In Progress (and queue it for the Jira bot)" : "Add this task to your Jira board in In Progress",
+        onclick: () => startTodayTask(r, onReload),
+      }, busy ? [spinner(), "…"] : "→ In Progress") : null);
+  }));
+
+  const sideCol = h("aside", { class: "tdd-col-side", "aria-label": "Coming up" },
+    panel("tdd-sec-rm", "rm", "Upcoming Releases", roadmap.length,
+      null, roadmapBody,
+      q ? "No matching planned releases." : "No release dates scheduled this week or next week.",
+      "This week + next week"),
+    panel("tdd-sec-next", "next", "To Do & Planned Next", upNext.length,
+      null, upNextBody,
+      q ? "No matching queued tasks." : "Nothing queued.",
+      "Jira To Do · Planner Next"));
+
+  put(root,
+    header,
+    kpis,
+    checkoutCards.length ? h("section", { class: "tdd-checkouts", "aria-label": "Local checkouts" }, checkoutCards) : null,
+    h("div", { class: "tdd-grid" }, mainCol, sideCol));
+}
+
+async function showToday(force) {
+  const view = currentView();
+  const root = h("div", { class: "td-page" });
+  todayView.root = root;
+  todayView.draw = () => {
+    if (todayView.root === root && root.isConnected) renderToday(root, load);
+  };
+  put(view, root);
+  put(root, loader("Loading your active development work…"));
+
+  const load = async (forceRefresh) => {
+    const [planner, jira, context, coverage, releases, workflows] = await Promise.all([
+      getPlanner(forceRefresh).catch(() => null),
+      api("/api/jira/board").catch(() => null),
+      api(`/api/today/context${forceRefresh ? "?refresh=1" : ""}`).catch(() => null),
+      api("/api/coverage").catch(() => null),
+      api("/api/releases").catch(() => null),
+      api("/api/workflows").catch(() => null),
+      getGuard(),
+    ]);
+    if (jira) useJiraBoard(jira);
+    if (workflows && workflows.workflows) cache.workflows = new Map(workflows.workflows.map((w) => [String(w.issue), w]));
+    if (releases && releases.report && releases.report.ticket_url) releasesView.ticketUrl = releases.report.ticket_url;
+    todayView.data = { planner, jira, context, coverage, releases, workflows };
+
+    // Gather all relevant issue IDs so hours, stage and Roadmap release date load cleanly.
+    const ids = new Set();
+    if (jira && jira.cards) for (const c of jira.cards) ids.add(String(c.issue_number));
+    if (planner && planner.periods) {
+      for (const p of Object.values(planner.periods)) for (const t of p.tasks || []) ids.add(String(t.issue_number));
+    }
+    if (context && context.checkouts) for (const co of context.checkouts) if (co.issue_id) ids.add(String(co.issue_id));
+    if (cache.guard && cache.guard.rows) for (const id of cache.guard.rows.keys()) ids.add(String(id));
+    if (ids.size) await loadStatuses([...ids]).catch(() => null);
+
+    if (!view.isConnected) return;
+    renderToday(root, load);
+  };
+
+  await load(Boolean(force));
+  if (view.isConnected) trackGuard();
+}
+
+document.addEventListener("jira-status", () => {
+  if (todayView.root && todayView.root.isConnected && todayView.draw) todayView.draw();
+});
+document.addEventListener("pr-guard", () => {
+  if (todayView.root && todayView.root.isConnected && todayView.draw) todayView.draw();
+});
+
 // ---- where a page's data comes from ---------------------------------------
 // Icons only: a green signal = read from Timeline when the page opens or refreshes, a blue database = our
 // stored copy (SQLite), an amber branch = git and GitHub. A page that mixes sources shows each one.
@@ -4769,7 +5755,7 @@ const SOURCE_ICONS = {
     path: "M6 3v12M18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM18 9a9 9 0 0 1-9 9" },
 };
 const PAGE_SOURCES = {
-  planner: ["live", "cache", "db", "git"], workflows: ["live", "cache", "db"], changes: ["db"], timeline: ["db"],
+  today: ["live", "cache", "db", "git"], planner: ["live", "cache", "db", "git"], workflows: ["live", "cache", "db"], changes: ["db"], timeline: ["db"],
   coverage: ["db", "git"], releases: ["live", "db", "git"], task: ["live", "db", "git"], jira: ["live", "db"],
 };
 
@@ -4790,6 +5776,7 @@ const HELP_SOURCES = ["live", "cache", "db", "git"];
 const HELP_SOURCE_NAME = { live: "Live from Timeline", cache: "Short-lived copy in memory", db: "Our database", git: "git and GitHub" };
 
 const HELP_TOPIC_ICON = {
+  today: "M12 2l2.4 7.2H22l-6 4.4 2.3 7.2L12 16.4 5.7 20.8 8 13.6 2 9.2h7.6z",
   planner: "M3 4h18v4H3zM3 12h8v8H3zM15 12h6v8h-6z",
   workflows: "M6 3v12M18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM18 9a9 9 0 0 1-9 9",
   changes: "M7 4 3 8l4 4M3 8h14M17 20l4-4-4-4M21 16H7",
@@ -4923,9 +5910,9 @@ async function showHelp(arg) {
 // (and the bar under the header) before anything is fetched. Each visit gets a fresh container, so a slower
 // page you already left can't draw over this one, and the previous page's timers are stopped.
 async function route(force) {
-  const [, rawName = "planner", arg] = (location.hash || "#/planner").split("/");
+  const [, rawName = "today", arg] = (location.hash || "#/today").split("/");
   const name = rawName === "board" ? "planner" : rawName; // old #/board links keep working
-  let label = "Planner";
+  let label = "Today";
   stopLive();
   clearTimeout(changesTimer);
   clearTimeout(flowListTimer);
@@ -4950,7 +5937,8 @@ async function route(force) {
     else if (name === "workflows") await showWorkflows(arg);
     else if (name === "help") await showHelp(arg);
     else if (name === "task") await showTask(arg ? decodeURIComponent(arg) : "", force);
-    else await showPlanner(force);
+    else if (name === "planner") await showPlanner(force);
+    else await showToday(force);
   } catch (error) {
     if (page === pageEl) showError(error);
   }
@@ -4980,4 +5968,4 @@ document.getElementById("refresh").addEventListener("click", async () => {
 
 window.addEventListener("hashchange", () => route(false));
 route(false);
-if (!/^#\/(planner|board)/.test(location.hash) && location.hash) getPlanner().catch(() => {});
+if (!/^#\/(planner|board|today)/.test(location.hash) && location.hash) getPlanner().catch(() => {});

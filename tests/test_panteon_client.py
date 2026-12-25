@@ -6,6 +6,7 @@ against a monkeypatched session.
 from datetime import date
 
 import json
+import time
 
 import pytest
 import requests
@@ -965,3 +966,36 @@ def test_extract_task_status_deadline_and_hours():
     assert status["hours_estimated"] == 12.0
     empty = pc.extract_task_status({"data": {}}, "2")
     assert empty["deadline"] is None and empty["hours_spent"] is None
+
+
+class TestRecentStatuses:
+    def test_rows_are_kept_for_a_while_and_errors_never(self, monkeypatch):
+        def taskbyissue(issue_id, headers, company_id=None):
+            if issue_id == "7":
+                raise requests.HTTPError(response=type("R", (), {"status_code": 404})())
+            return {"data": {"title": "T", "stage_qa": 4}}
+        monkeypatch.setattr(pc, "get_task_by_issue", taskbyissue)
+        pc.get_task_statuses(["5", "7"], {})
+        kept = pc.recent_statuses(["5", "7", "8"], max_age=60)
+        assert list(kept) == ["5"] and kept["5"]["release_state"] == "qa approved"
+        kept["5"]["title"] = "changed by a caller"
+        assert pc.recent_statuses(["5"], max_age=60)["5"]["title"] == "T"  # callers get copies
+        assert pc.recent_statuses(["5"], max_age=60, now=time.time() + 61) == {}
+
+
+class TestRoadmapTasks:
+    def test_reads_the_tasks_of_one_project(self, monkeypatch):
+        seen = {}
+
+        def get(url, headers=None, timeout=None):
+            seen["url"] = url
+            return _FakeResponse(200, {"status": "success", "data": {"tasks": [{"issue_number": 5, "release": "22.12.2026"}],
+                                                                      "roadmaps": ["22.12.2026"], "can_change": False}})
+        monkeypatch.setattr(pc._SESSION, "get", get)
+        assert pc.fetch_roadmap_tasks("16", {}) == [{"issue_number": 5, "release": "22.12.2026"}]
+        assert seen["url"].endswith("/api/roadmap/tasks?project_id=16")
+
+    def test_an_answer_without_data_is_an_error(self, monkeypatch):
+        monkeypatch.setattr(pc._SESSION, "get", lambda *a, **k: _FakeResponse(200, {"status": "error"}))
+        with pytest.raises(LookupError):
+            pc.fetch_roadmap_tasks(16, {})

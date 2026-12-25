@@ -18,3 +18,12 @@ def _request_log_dir(tmp_path, monkeypatch):
 @pytest.fixture(autouse=True)
 def _no_request_pacing(monkeypatch):
     monkeypatch.setenv("PANTEON_MIN_REQUEST_GAP_MS", "0")
+
+
+@pytest.fixture(autouse=True)
+def _fresh_status_store():
+    # panteon_client keeps the status rows it read in memory; a test must not see another test's rows.
+    import panteon_client
+    panteon_client.forget_statuses()
+    yield
+    panteon_client.forget_statuses()

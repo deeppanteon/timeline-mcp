@@ -19,9 +19,9 @@ import random
 import re
 import threading
 import time
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import requests
 from starlette.applications import Starlette
@@ -34,6 +34,7 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 # Importing panteon_client loads the .env next to it (see panteon_client.py).
+import daily_log
 import jira_board
 import panteon_client
 import release_check
@@ -50,6 +51,10 @@ WEB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 HOSTNAME = "timeline.localhost"
 ALLOWED_HOSTS = ["127.0.0.1", "localhost", HOSTNAME]
 MAX_STATUS_IDS = 100
+# /api/statuses answers with a row another lookup read this recently (panteon_client.recent_statuses) instead of
+# asking Timeline again; `fresh=1` (the Refresh button) always asks.
+STATUS_REUSE_SECONDS = 10 * 60
+COMMENT_HTML_CHARS = 8000  # the Today page's whole latest comment, as Timeline stores it, cut here
 MAX_GUARD_IDS = 60  # extra tickets (planner, watchlist, workflows, Jira board) looked up for the PR guard
 # Polling is tiered so it feels live without spikes. Every HEARTBEAT the `now`
 # planner period (1 request) and the watched tasks' timelines (1 each) are read;
@@ -73,7 +78,8 @@ WAKE_DEBOUNCE_SECONDS = 2.0  # a burst of events becomes one check
 SCHEDULE = {"heartbeat_minutes": DEFAULT_HEARTBEAT_MINUTES, "full_minutes": DEFAULT_SNAPSHOT_MINUTES,
             "stage_minutes": STAGE_REFRESH_MINUTES, "off_hours_minutes": OFF_HOURS_MINUTES,
             "active_hours": DEFAULT_ACTIVE_HOURS, "jitter_percent": int(JITTER * 100),
-            "coverage_minutes": COVERAGE_MINUTES, "coverage_off_hours_minutes": COVERAGE_OFF_HOURS_MINUTES}
+            "coverage_minutes": COVERAGE_MINUTES, "coverage_off_hours_minutes": COVERAGE_OFF_HOURS_MINUTES,
+            "daylog_minutes": daily_log.SYNC_MINUTES, "daylog_off_hours_minutes": daily_log.SYNC_OFF_HOURS_MINUTES}
 
 
 PLANNER_CACHE_SECONDS = 300
@@ -190,6 +196,14 @@ def _respond(call: Callable[[], Any]) -> JSONResponse:
         return JSONResponse({"error": f"Could not reach Panteon Timeline: {exc}"}, status_code=502)
 
 
+def _issue_key(identifier: Any) -> str:
+    """The issue id get_task_statuses files a row under: the number in an ID or task URL, else the text as given."""
+    try:
+        return panteon_client.extract_issue_id(str(identifier))
+    except ValueError:
+        return str(identifier)
+
+
 def _plain_snippet(text: Optional[str], limit: int = 220) -> str:
     """Plain single-line preview of a Timeline comment body (HTML stripped, whitespace collapsed)."""
     clean = html.unescape(re.sub(r"<[^>]+>", " ", str(text or "")))
@@ -259,7 +273,8 @@ def today_activity(base_dir: Optional[str] = None, me: Optional[str] = None) -> 
     Latest watched comment, commit, and stage-change activity per issue from local
     SQLite `task_events` (no Timeline calls, never creates the database). Sets
     `after_me` when the newest comment is from someone else and arrived after your
-    own latest comment or commit.
+    own latest comment or commit. The newest comment comes as a one-line `body` and
+    whole (`html`, as Timeline stores it, cut at COMMENT_HTML_CHARS with `cut`).
     """
     conn = panteon_client._open_planner_db(base_dir, create=False)
     if conn is None:
@@ -290,6 +305,8 @@ def today_activity(base_dir: Optional[str] = None, me: Optional[str] = None) -> 
                 "at": at,
                 "by": emp or "Unknown",
                 "body": _plain_snippet(body),
+                "html": (body or "")[:COMMENT_HTML_CHARS],  # the whole comment, drawn by the page's richText
+                "cut": len(body or "") > COMMENT_HTML_CHARS,
                 "is_me": is_me,
                 "after_me": False,
             }
@@ -312,45 +329,75 @@ def today_activity(base_dir: Optional[str] = None, me: Optional[str] = None) -> 
     return out
 
 
-RELEASE_DATES_CACHE_SECONDS = 600
-
-
-def upcoming_release_dates(
-    headers: Dict[str, str],
-    projects: List[Dict[str, Any]],
-    today: Optional[Any] = None,
-) -> List[Dict[str, Any]]:
+def roadmap_releases(headers: Dict[str, str], projects: List[Dict[str, Any]]) -> Dict[str, Any]:
     """
-    Scheduled production release dates from Timeline's Roadmap for this week and
-    next week (Monday of this week through Sunday of next week), across all open
-    tasks (including teammates' tasks) in the configured projects, so dates with
-    no task assigned to you still appear on Today.
-    Returns [{"date": "YYYY-MM-DD", "total": <unique task count>}] sorted soonest first.
+    Every release on Timeline's Roadmap with its tasks, as the release columns of its Roadmap page
+    (/roadmap#/<list code>) show them: each configured project's tasks that are planned for a release and not live
+    yet, also your teammates'. One request per project (fetch_roadmap_tasks).
+    {"releases": [{"release" (as Timeline writes it: dd.mm.yyyy, or a word such as ASAP), "date" (ISO; None for a
+    word), "tasks": [{"issue_number", "title", "stage_status", "ready" (QA done or skipped: going live pending),
+    "url"}]}] (words first, then the soonest date first; a passed date is a late release), "pages": [{"code", "url"}]}.
     """
-    from datetime import date as _date, timedelta as _timedelta
-
-    base = today or _date.today()
-    week_start = base - _timedelta(days=base.weekday())
-    week_end = week_start + _timedelta(days=13)
-    start_iso, end_iso = week_start.isoformat(), week_end.isoformat()
-    by_date: Dict[str, set] = {}
+    by_release: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    pages = []
     for proj in projects or []:
-        pid = proj.get("id")
-        if not pid:
+        if not proj.get("id"):
             continue
-        first = panteon_client.fetch_project_tasks(pid, headers, code=proj.get("code"), everyone=True)
-        pages = [first]
-        tabs = [t.get("name") for t in (first.get("tabs") or []) if t.get("name")]
-        for tab in tabs[1:]:
-            pages.append(panteon_client.fetch_project_tasks(pid, headers, code=proj.get("code"), tab=tab, everyone=True))
-        pages.append(panteon_client.fetch_project_tasks(pid, headers, code=proj.get("code"), support=True, everyone=True))
-        for page in pages:
-            for group in page.get("groups") or []:
-                for task in group.get("tasks") or []:
-                    iso = panteon_client._normalize_date(task.get("release") or "")
-                    if iso and re.fullmatch(r"\d{4}-\d{2}-\d{2}", iso) and start_iso <= iso <= end_iso:
-                        by_date.setdefault(iso, set()).add(str(task.get("issue_number")))
-    return [{"date": d, "total": len(ids)} for d, ids in sorted(by_date.items())]
+        pages.append({"code": proj.get("code"), "url": f"{panteon_client.BASE_URL}/roadmap#/{proj.get('code')}"})
+        for task in panteon_client.fetch_roadmap_tasks(proj["id"], headers):
+            release = str(task.get("release") or "").strip()
+            issue = str(task.get("issue_number") or "")
+            if not release or not issue:
+                continue  # "Roadmap not set"
+            code = task.get("code") or proj.get("code")
+            by_release.setdefault(release, {})[issue] = {
+                "issue_number": issue, "title": task.get("title") or "", "stage_status": task.get("stage_status") or "",
+                "ready": task.get("stage_qa") in (1, 4),
+                "url": f"{panteon_client.BASE_URL}/tasks#/list/{code}/edit/{issue}" if code else None,
+            }
+    releases = []
+    for release, tasks in by_release.items():
+        iso = panteon_client._normalize_date(release)
+        date_iso = iso if re.fullmatch(r"\d{4}-\d{2}-\d{2}", iso or "") else None
+        releases.append({"release": release, "date": date_iso,
+                         "tasks": sorted(tasks.values(), key=lambda t: int(t["issue_number"]) if t["issue_number"].isdigit() else 0)})
+    releases.sort(key=lambda r: (r["date"] is not None, r["date"] or r["release"]))
+    return {"releases": releases, "pages": pages}
+
+
+# The Today page's copy of the Roadmap is kept in memory (one request per project per read). A failed read keeps the
+# last copy and is not repeated for a while, so a Timeline outage doesn't cost a request on every visit.
+ROADMAP_CACHE_SECONDS = 10 * 60
+ROADMAP_RETRY_SECONDS = 120
+
+
+class RoadmapCache:
+    """The Today page's copy of roadmap_releases. One read at a time: a caller that waited gets its result."""
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self.lock = threading.Lock()
+        self.clock = clock
+        self.data: Optional[Dict[str, Any]] = None
+        self.read_at = 0.0
+        self.failed_at: Optional[float] = None
+        self.error: Optional[str] = None
+
+    def get(self, read: Callable[[], Dict[str, Any]], force: bool = False) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """
+        (data, error): the kept copy while it is fresh, else `read()`'s. A failed read keeps the last copy (None when
+        there is none) and returns its error; it is tried again after ROADMAP_RETRY_SECONDS, or at once with `force`.
+        """
+        with self.lock:
+            now = self.clock()
+            fresh = self.data is not None and now - self.read_at < ROADMAP_CACHE_SECONDS
+            resting = self.failed_at is not None and now - self.failed_at < ROADMAP_RETRY_SECONDS
+            if not force and (fresh or resting):
+                return self.data, self.error
+            try:
+                self.data, self.read_at, self.failed_at, self.error = read(), now, None, None
+            except (PermissionError, LookupError, ValueError, requests.RequestException) as exc:
+                self.failed_at, self.error = now, str(exc) or exc.__class__.__name__
+            return self.data, self.error
 
 
 def build_today_context(
@@ -359,13 +406,16 @@ def build_today_context(
     pos_dir: Optional[str] = None,
     me: Optional[str] = None,
     runner: Any = release_check._subprocess_runner,
-    release_dates: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
+    """
+    What the Today page needs besides the other pages' data, from this computer only (local git and SQLite, no
+    Timeline call): the local checkouts (today_local_git), the latest activity of watched tasks (today_activity) and
+    your Timeline name. The Roadmap comes separately (/api/today/roadmap), so it never holds the page up.
+    """
     return {
         "checkouts": today_local_git(repo_dir, pos_dir, runner=runner),
         "activity": today_activity(base_dir, me=me),
         "me": (me or "").strip() or None,
-        "release_dates": release_dates if release_dates is not None else [],
     }
 
 
@@ -386,6 +436,8 @@ def create_app(
     releases_builder: Callable[..., Any] = release_notes.build_release_notes,
     releases_cache: Optional[ReportCache] = None,
     pr_task_lookup: Optional[Callable[[str], Dict[str, Any]]] = None,
+    daylog_sync: Callable[..., Any] = daily_log.sync,
+    daylog_power: Optional[Callable[[Optional[str]], Any]] = None,
 ) -> Starlette:
     """
     Builds the app. `user_id` and `base_dir` work as in fetch_my_day;
@@ -399,7 +451,9 @@ def create_app(
     is the duell-pos checkout (default: DUELL_POS_DIR, then ../duell-pos).
     `pr_task_lookup(issue)` reads a task from Timeline for Write with AI
     (default: `fetch_task_data`). `releases_builder` / `releases_cache`
-    build and keep the Releases page's report (release_notes.py).
+    build and keep the Releases page's report (release_notes.py). `daylog_sync` is the Daily Log's sync
+    (daily_log.sync); its git and gh calls use `pr_runner` too. `daylog_power(base_dir)` reads the laptop's times
+    again before the page is built (default: daily_log.refresh_power, the system journal).
     """
     git_kwargs = {"runner": work_runner} if work_runner else {}
     pr_kwargs = {"runner": pr_runner} if pr_runner else {}
@@ -408,7 +462,7 @@ def create_app(
     planners = planner_cache or PlannerCache()
     coverage = coverage_cache or CoverageCache()
     releases = releases_cache or ReportCache()
-    rel_dates_cache: Dict[str, Any] = {"data": None, "at": 0.0, "lock": threading.Lock()}
+    roadmap = RoadmapCache()  # the Today page's copy of Timeline's Roadmap
     image_dir = Path(panteon_client.planner_db_path(base_dir)).parent / "images"
 
     def headers():
@@ -450,7 +504,16 @@ def create_app(
                 raise ValueError("Add at least one issue ID.")
             if len(ids) > MAX_STATUS_IDS:
                 raise ValueError(f"Check at most {MAX_STATUS_IDS} issues at a time.")
-            return {"statuses": panteon_client.get_task_statuses(ids, headers())}
+            keys = list(dict.fromkeys(_issue_key(i) for i in ids))  # in order, once each, as get_task_statuses does
+            fresh = request.query_params.get("fresh") in ("1", "true")
+            known = {} if fresh else panteon_client.recent_statuses(keys, STATUS_REUSE_SECONDS)
+            asked = [k for k in keys if k not in known]
+            read = {r["issue_id"]: r for r in panteon_client.get_task_statuses(asked, headers())} if asked else {}
+            rows = [known.get(k) or read[k] for k in keys]
+            today = date.today()
+            for row in rows:  # the Roadmap date judged as on Releases and Coverage, for pages without those reports
+                row["plan"] = panteon_client.planned_release(row, False, today)
+            return {"statuses": rows}
         return _respond(lookup)
 
     def api_task(request: Request):
@@ -743,6 +806,8 @@ def create_app(
             "schedule": SCHEDULE,
             "socket": timeline_socket.STATUS,
             "planner_cache_minutes": PLANNER_CACHE_SECONDS / 60,
+            "roadmap_cache_minutes": ROADMAP_CACHE_SECONDS // 60,
+            "status_reuse_minutes": STATUS_REUSE_SECONDS // 60,
             "request_gap_ms": int(os.getenv("PANTEON_MIN_REQUEST_GAP_MS") or 200),
             "database": panteon_client.planner_db_path(base_dir),
             "last_planner_check": panteon_client.last_planner_check(resolved_user(), base_dir),
@@ -961,13 +1026,16 @@ def create_app(
     closed_cache: Dict[str, Any] = {}  # issue -> (checked_at, is_closed, deadline/hours); a closed task rarely reopens
 
     def closed_issues(issues):
-        """The issues Timeline reports as closed (task_status), one taskbyissue call each, remembered for 10 minutes.
-        Best effort: a Timeline failure just means no closed pill."""
+        """The issues Timeline reports as closed (task_status), remembered for 10 minutes: from a status row another
+        lookup read within STATUS_REUSE_SECONDS, else one taskbyissue call each. Best effort: a Timeline failure just
+        means no closed pill."""
         now = time.time()
         stale = [i for i in issues if i not in closed_cache or now - closed_cache[i][0] > 600]
         if stale:
+            recent = panteon_client.recent_statuses(stale, STATUS_REUSE_SECONDS)
+            ask = [i for i in stale if i not in recent]
             try:
-                for row in panteon_client.get_task_statuses(stale, headers()):
+                for row in list(recent.values()) + (panteon_client.get_task_statuses(ask, headers()) if ask else []):
                     if not row.get("error"):
                         closed_cache[str(row["issue_id"])] = (now, row.get("task_status") == "closed", {
                             k: row.get(k) for k in ("deadline", "hours_spent", "hours_estimated")})
@@ -1045,30 +1113,96 @@ def create_app(
                                                                 pr_created=body.get("pr_created"), **place)})
 
     def api_today_context(request: Request):
+        return _respond(lambda: build_today_context(base_dir, repo_dir=repo_dir, pos_dir=pos_dir, me=work_config().get("me"),
+                                                    runner=pr_runner or release_check._subprocess_runner))
+
+    def api_today_roadmap(request: Request):
         def load():
             cfg = work_config()
-            me = cfg.get("me")
-            runner = pr_runner or release_check._subprocess_runner
-            dates: List[Dict[str, Any]] = []
             projects = [{"id": r["id"], "code": code} for code, r in (cfg.get("repos") or {}).items() if r.get("id")]
-            if projects:
-                now_mono = time.monotonic()
-                force = request.query_params.get("refresh") in ("1", "true")
-                with rel_dates_cache["lock"]:
-                    cached = rel_dates_cache["data"]
-                    fresh = cached is not None and (now_mono - rel_dates_cache["at"] < RELEASE_DATES_CACHE_SECONDS)
-                if fresh and not force:
-                    dates = cached
-                else:
-                    try:
-                        dates = upcoming_release_dates(headers(), projects)
-                        with rel_dates_cache["lock"]:
-                            rel_dates_cache["data"] = dates
-                            rel_dates_cache["at"] = now_mono
-                    except (PermissionError, LookupError, requests.RequestException):
-                        dates = cached or []
-            return build_today_context(base_dir, repo_dir=repo_dir, pos_dir=pos_dir, me=me, runner=runner, release_dates=dates)
+            if not projects:
+                return {"releases": [], "pages": [], "error": None}
+            data, error = roadmap.get(lambda: roadmap_releases(headers(), projects),
+                                      force=request.query_params.get("refresh") in ("1", "true"))
+            return {**(data or {"releases": [], "pages": []}), "error": error}
         return _respond(load)
+
+    # ---- daily log (daily_log.py): reads SQLite and local git; only the sync talks to Timeline and GitHub ----
+    daylog_runner = pr_runner or release_check._subprocess_runner
+
+    power = daylog_power if daylog_power is not None else daily_log.refresh_power
+
+    def daylog_view(day: Optional[str]) -> Dict[str, Any]:
+        return daily_log.daily_log(day or None, work_config(), base_dir, repo_dir, pos_dir, runner=daylog_runner,
+                                   power=power)
+
+    def api_daylog(request: Request):
+        return _respond(lambda: daylog_view(request.query_params.get("day")))
+
+    async def api_daylog_sync(request: Request):
+        denied = guarded(request)
+        if denied:
+            return denied
+        body = await json_body(request)
+
+        def run():
+            day = daily_log.parse_day(body["day"]) if body.get("day") else None
+            result = daylog_sync(headers(), work_config(), base_dir, repo_dir, pos_dir, runner=daylog_runner,
+                                 home=claude_home, force_day=day)
+            return {**daylog_view(body.get("day")), "sync": result}
+        return await run_in_threadpool(_respond, run)
+
+    # Every correction answers with the day's whole page, so the page simply redraws.
+    daylog_changes: Dict[str, Callable[[Dict[str, Any]], Any]] = {
+        "entry": lambda b: daily_log.add_entry(base_dir, b.get("day"), b.get("kind"), b.get("issue"), b.get("start"),
+                                               b.get("end"), b.get("note"), bool(b.get("repeat"))),
+        "entry-update": lambda b: daily_log.update_entry(base_dir, b.get("key"), b.get("day"), b.get("kind"),
+                                                         b.get("issue"), b.get("start"), b.get("end"), b.get("note")),
+        "entry-delete": lambda b: daily_log.delete_entry(base_dir, b.get("key"), b.get("day")),
+        "entry-stop": lambda b: daily_log.stop_repeating(base_dir, b.get("key"), b.get("day")),
+        "fix": lambda b: daily_log.set_fix(base_dir, b.get("day"), b.get("target"), b.get("action"), b.get("issue"),
+                                           b.get("start"), b.get("end"), b.get("note")),
+        "unfix": lambda b: daily_log.remove_fix(base_dir, b.get("day"), b.get("target")),
+        "final": lambda b: daily_log.set_final(base_dir, b.get("day"), b.get("start"), b.get("end"), b.get("value"),
+                                               b.get("note")),
+        "final-clear": lambda b: daily_log.clear_final(base_dir, b.get("day"), b.get("start"), b.get("end")),
+        "review": lambda b: daily_log.set_review(base_dir, b.get("day"), b.get("reviewed") if "reviewed" in b else None,
+                                                 b.get("note") if "note" in b else None),
+        "assign": lambda b: daily_log.assign_events(base_dir, b.get("day"), b.get("keys"), b.get("value")),
+        "rule-add": lambda b: daily_log.add_rule(base_dir, b.get("field"), b.get("value"), b.get("target")),
+        "rule-delete": lambda b: daily_log.delete_rule(base_dir, b.get("id")),
+        "plan": lambda b: daily_log.set_plan(base_dir, b.get("day"), b.get("issue"), b.get("minutes"), b.get("at")),
+        "plan-reset": lambda b: daily_log.reset_plan(base_dir, b.get("day"), b.get("issue")),
+        "plan-slots": lambda b: daily_log.set_plan_slots(base_dir, b.get("day"), b.get("slots"), b.get("out")),
+        "plan-auto": lambda b: daily_log.clear_plan_slots(base_dir, b.get("day")),
+        "day": lambda b: daily_log.set_day(base_dir, b.get("day"), **{k: b[k] for k in ("target", "off") if k in b}),
+    }
+
+    def daylog_batch(body: Dict[str, Any]) -> None:
+        """Several changes of one day in order, answered once (an edit on the chart is often two or three)."""
+        changes = body.get("changes")
+        if not isinstance(changes, list) or not changes or len(changes) > 50:
+            raise ValueError("Send 1 to 50 changes.")
+        for change in changes:
+            run = daylog_changes.get(change.get("action")) if isinstance(change, dict) else None
+            if run is None or change.get("action") == "batch":
+                raise ValueError("Unknown Daily Log change.")
+            run({**change, "day": body.get("day")})
+    daylog_changes["batch"] = daylog_batch
+
+    async def api_daylog_change(request: Request):
+        denied = guarded(request)
+        if denied:
+            return denied
+        change = daylog_changes.get(request.path_params["action"])
+        if change is None:
+            return JSONResponse({"error": "Unknown Daily Log change."}, status_code=404)
+        body = await json_body(request)
+
+        def run():
+            change(body)
+            return daylog_view(body.get("day"))
+        return await run_in_threadpool(_respond, run)
 
     def api_jira_remove(request: Request):
         denied = guarded(request)
@@ -1079,6 +1213,10 @@ def create_app(
     routes = [
         Route("/", index),
         Route("/api/today/context", api_today_context),
+        Route("/api/today/roadmap", api_today_roadmap),
+        Route("/api/daylog", api_daylog),
+        Route("/api/daylog/sync", api_daylog_sync, methods=["POST"]),
+        Route("/api/daylog/{action}", api_daylog_change, methods=["POST"]),
         Route("/api/jira/board", api_jira_board),
         Route("/api/jira/task/{issue}", api_jira_task),
         Route("/api/jira/my-tasks", api_jira_my_tasks),
@@ -1225,6 +1363,24 @@ def run_coverage_scheduler(rebuild: Callable[[], Any], stop: threading.Event, ac
             rebuild()
         except Exception as exc:  # keep the loop alive whatever fails
             print(f"Release coverage check failed: {exc}", flush=True)
+        wait = (minutes if is_active(now(), active_hours) else off_hours_minutes) * 60
+        if stop.wait(wait * (1 + random.uniform(-jitter, jitter))):
+            return
+
+
+def run_daylog_scheduler(sync: Callable[[], Any], stop: threading.Event, active_hours: Optional[tuple] = None,
+                         minutes: float = daily_log.SYNC_MINUTES, off_hours_minutes: float = daily_log.SYNC_OFF_HOURS_MINUTES,
+                         now: Callable[[], datetime] = datetime.now, jitter: float = JITTER,
+                         first_delay: float = 90) -> None:
+    """Syncs the Daily Log shortly after startup, then hourly (every few hours outside the active hours): Claude's
+    session logs must be copied before Claude deletes them, and the timesheets change during the day."""
+    if stop.wait(first_delay):
+        return
+    while True:
+        try:
+            sync()
+        except Exception as exc:  # keep the loop alive whatever fails
+            print(f"Daily Log sync failed: {exc}", flush=True)
         wait = (minutes if is_active(now(), active_hours) else off_hours_minutes) * 60
         if stop.wait(wait * (1 + random.uniform(-jitter, jitter))):
             return
@@ -1382,6 +1538,10 @@ def main(argv=None) -> int:
                                  panteon_client.build_api_headers(),
                                  work_session.public_config(work_session.load_config())["projects"],
                                  panteon_client.resolve_user_id(args.user_id))),
+        stop, parse_active_hours(args.active_hours))).start()
+    threading.Thread(target=run_daylog_scheduler, daemon=True, args=(
+        lambda: daily_log.sync(panteon_client.build_api_headers(), work_session.load_config(), args.base_dir,
+                               args.repo_dir, args.pos_dir),
         stop, parse_active_hours(args.active_hours))).start()
     try:
         uvicorn.run(create_app(args.user_id, args.base_dir, args.repo_dir, planner_cache=planner_cache, pos_dir=args.pos_dir,

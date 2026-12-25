@@ -193,6 +193,28 @@ class TestDashboardHttp:
         assert [s["issue_id"] for s in body["statuses"]] == ["5", "6"]
         assert body["statuses"][0]["release_state"] == "qa approved"
 
+    def test_statuses_carry_the_release_plan(self, client, monkeypatch):
+        rows = {"5": {"title": "T", "stage_qa": 4, "release": "01.01.2099"}, "6": {"title": "U"}}
+        monkeypatch.setattr(pc, "get_task_by_issue", lambda issue_id, headers, company_id=None: {"data": rows[issue_id]})
+        statuses = client.get("/api/statuses?ids=5,6").json()["statuses"]
+        assert statuses[0]["plan"]["date"] == "2099-01-01" and statuses[0]["plan"]["state"] == "ready"
+        assert statuses[1]["plan"] is None
+
+    def test_statuses_reuse_a_recent_read_unless_fresh(self, client, monkeypatch):
+        calls = []
+
+        def taskbyissue(issue_id, headers, company_id=None):
+            calls.append(issue_id)
+            return {"data": {"title": f"T{issue_id}", "stage_qa": 2}}
+        monkeypatch.setattr(pc, "get_task_by_issue", taskbyissue)
+        pc.get_task_statuses(["5"], {})  # e.g. the scheduler's stage check read #5 a moment ago
+        rows = client.get("/api/statuses?ids=5,6").json()["statuses"]
+        assert [r["issue_id"] for r in rows] == ["5", "6"] and calls == ["5", "6"]
+        client.get("/api/statuses?ids=6,5")
+        assert calls == ["5", "6"]  # both read within STATUS_REUSE_SECONDS
+        client.get("/api/statuses?ids=5&fresh=1")
+        assert calls == ["5", "6", "5"]
+
     def test_statuses_validation(self, client):
         assert client.get("/api/statuses").status_code == 400
         too_many = ",".join(str(i) for i in range(dashboard.MAX_STATUS_IDS + 1))
@@ -772,6 +794,8 @@ class TestTodayContext:
         act = dashboard.today_activity(str(tmp_path), me="Deep Panara")
         assert act["100"]["last_comment"]["by"] == "Markus"
         assert act["100"]["last_comment"]["body"] == "Still broken"
+        assert act["100"]["last_comment"]["html"] == "<p>Still <b>broken</b></p>"  # whole, for the page's richText
+        assert act["100"]["last_comment"]["cut"] is False
         assert act["100"]["last_comment"]["after_me"] is True
         assert act["200"]["last_comment"]["after_me"] is False
         assert act["200"]["last_commit"]["by"] == "Deep Panara"
@@ -813,34 +837,73 @@ class TestTodayContext:
         body = resp.json()
         assert body["me"] == "Deep Panara"
         assert body["activity"] == {}
-        assert body["release_dates"] == []
         assert [c["repo"] for c in body["checkouts"]] == ["duell-admin", "duell-pos"]
+        assert client.get("/api/today/roadmap").json() == {"releases": [], "pages": [], "error": None}  # no project set up
 
-    def test_upcoming_release_dates_keeps_this_and_next_week_only(self, monkeypatch):
-        from datetime import date
+    def test_today_roadmap_endpoint(self, tmp_path, monkeypatch):
+        good = {"releases": [{"release": "05.01.2027", "date": "2027-01-05", "tasks": []}], "pages": []}
+        answers = [requests.ConnectionError("Timeline is down"), good]
+        seen = []
 
-        def fake_fetch(pid, headers, code=None, tab=None, support=False, everyone=False):
-            if support:
-                return {"groups": [{"tasks": [{"issue_number": "901", "release": "22.12.2026"}]}]}
-            if tab == "Archive":
-                return {"groups": [{"tasks": [
-                    {"issue_number": "902", "release": "ASAP"},
-                    {"issue_number": "903", "release": "04.01.2027"},  # week after next — excluded
-                ]}]}
-            return {
-                "tabs": [{"name": "Priority"}, {"name": "Archive"}],
-                "groups": [{"tasks": [
-                    {"issue_number": "801", "release": "15.12.2026"},  # last week — excluded
-                    {"issue_number": "900", "release": "21.12.2026"},  # this week
-                    {"issue_number": "901", "release": "22.12.2026"},  # this week
-                    {"issue_number": "904", "release": "29.12.2026"},  # next week
-                ]}],
-            }
+        def read(headers, projects):
+            seen.append(projects)
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        monkeypatch.setenv("PANTEON_BEARER_TOKEN", "tok")
+        monkeypatch.setattr(dashboard, "roadmap_releases", read)
+        client = TestClient(dashboard.create_app(
+            base_dir=str(tmp_path), repo_dir=str(tmp_path / "no-admin"), pos_dir=str(tmp_path / "no-pos"),
+            work_config=lambda: {"repos": {"15033": {"id": 16}, "999": {}}, "me": None},
+        ), base_url="http://localhost")
+        assert client.get("/api/today/roadmap").json() == {"releases": [], "pages": [], "error": "Timeline is down"}
+        assert client.get("/api/today/roadmap?refresh=1").json() == {**good, "error": None}
+        assert seen == [[{"id": 16, "code": "15033"}]] * 2  # a repo without a Timeline project id is skipped
 
-        monkeypatch.setattr(pc, "fetch_project_tasks", fake_fetch)
-        out = dashboard.upcoming_release_dates({}, [{"id": 16, "code": "15033"}], today=date(2026, 12, 21))
-        assert out == [
-            {"date": "2026-12-21", "total": 1},
-            {"date": "2026-12-22", "total": 1},
-            {"date": "2026-12-29", "total": 1},
-        ]
+    def test_roadmap_cache_keeps_reads_and_rests_after_a_failure(self):
+        clock = {"now": 1000.0}
+        cache = dashboard.RoadmapCache(clock=lambda: clock["now"])
+        reads = []
+
+        def read(result):
+            def go():
+                reads.append(result)
+                if isinstance(result, Exception):
+                    raise result
+                return result
+            return go
+
+        first, second = {"releases": [1]}, {"releases": [2]}
+        assert cache.get(read(first)) == (first, None)
+        assert cache.get(read(second)) == (first, None)  # fresh: no second read
+        assert cache.get(read(second), force=True) == (second, None)
+        clock["now"] += dashboard.ROADMAP_CACHE_SECONDS
+        assert cache.get(read(requests.ConnectionError("down"))) == (second, "down")  # the last copy stays
+        assert cache.get(read(first)) == (second, "down")  # resting after the failure
+        clock["now"] += dashboard.ROADMAP_RETRY_SECONDS
+        assert cache.get(read(first)) == (first, None)
+        assert len(reads) == 4
+
+    def test_roadmap_releases_lists_every_release_with_its_tasks(self, monkeypatch):
+        asked = []
+
+        def fake_roadmap(pid, headers):
+            asked.append(pid)
+            return [
+                {"issue_number": 904, "title": "Later", "release": "05.01.2027", "stage_status": "Development in progress", "stage_qa": 0},
+                {"issue_number": 900, "title": "Late", "release": "09.12.2026", "stage_status": "QA in progress", "stage_qa": 2, "code": 15033},
+                {"issue_number": 901, "title": "Hot", "release": "ASAP", "stage_status": "QA done", "stage_qa": 4},
+                {"issue_number": 899, "title": "Also later", "release": "05.01.2027", "stage_status": "", "stage_qa": 1},
+                {"issue_number": 905, "title": "No date", "release": None},  # "Roadmap not set": left out
+            ]
+
+        monkeypatch.setattr(pc, "fetch_roadmap_tasks", fake_roadmap)
+        out = dashboard.roadmap_releases({}, [{"id": 16, "code": "15033"}, {"id": None}])
+        assert [(r["release"], r["date"]) for r in out["releases"]] == [
+            ("ASAP", None), ("09.12.2026", "2026-12-09"), ("05.01.2027", "2027-01-05")]
+        later = out["releases"][2]["tasks"]
+        assert [t["issue_number"] for t in later] == ["899", "904"] and [t["ready"] for t in later] == [True, False]
+        assert later[0]["url"] == f"{pc.BASE_URL}/tasks#/list/15033/edit/899"
+        assert out["pages"] == [{"code": "15033", "url": f"{pc.BASE_URL}/roadmap#/15033"}]
+        assert asked == [16]  # one request per project with an id

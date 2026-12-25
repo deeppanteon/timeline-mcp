@@ -12,5 +12,13 @@
   "claude": "~/.local/bin/claude",
   "terminal": "gnome-terminal",
   "me": "Your Name As Timeline Shows It",
-  "git_authors": ["you@example.com"]
+  "git_authors": ["you@example.com"],
+  "daily_log": {
+    "target_hours": 8,
+    "lunch_minutes": 30,
+    "break_minutes": 10,
+    "work_hours": "09:00-17:30",
+    "prompt_tickets": true,
+    "ignore_projects": []
+  }
 }

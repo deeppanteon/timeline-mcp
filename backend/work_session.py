@@ -96,6 +96,8 @@ def load_config(path: Optional[str] = None) -> Dict[str, Any]:
         "me": (raw.get("me") or "").strip() or None,
         # Git emails that count as you for release coverage; empty = each checkout's own `git config user.email`.
         "git_authors": [str(a).strip() for a in (raw.get("git_authors") or []) if str(a).strip()],
+        # The Daily Log's settings (daily_log.settings): work hours, daily target, ticket numbers from your prompts.
+        "daily_log": raw.get("daily_log") if isinstance(raw.get("daily_log"), dict) else {},
     }
 
 

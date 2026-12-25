@@ -221,6 +221,11 @@ class TestDashboard:
         app = dashboard.create_app(user_id=135, base_dir=str(tmp_path), work_config=lambda: {"repos": {}})
         return TestClient(app, base_url="http://127.0.0.1:8765")
 
+    def test_board_reuses_status_rows_read_a_moment_ago(self, client, monkeypatch):
+        client.post("/api/jira/cards", json={"issue": "5", "status": "To Do"}, headers=self.G)  # reads #5 once
+        monkeypatch.setattr(pc, "get_task_by_issue", lambda *a, **k: pytest.fail("asked Timeline again"))
+        assert client.get("/api/jira/board").json()["cards"][0]["closed"] is False
+
     def test_writes_need_the_header(self, client):
         assert client.post("/api/jira/cards", json={"issue": "5", "status": "To Do"}).status_code == 403
         assert client.post("/api/jira/cards/5/move", json={"status": "Done"}).status_code == 403

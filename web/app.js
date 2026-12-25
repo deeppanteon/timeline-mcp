@@ -11,7 +11,7 @@ const main = document.getElementById("view");
 let pageEl = main;
 const currentView = () => pageEl;
 const timelineUrls = new Map(); // issue number -> its Timeline URL, learned from every API response
-const cache = { jiraMine: null, jiraSupport: null, watched: new Set(), planner: null, statuses: new Map(), boards: null, projects: null, projectTasks: new Map(), workflows: null, guard: null };
+const cache = { jiraMine: null, jiraSupport: null, watched: new Set(), planner: null, statuses: new Map(), statusesFresh: false, boards: null, projects: null, projectTasks: new Map(), workflows: null, guard: null };
 
 // ---- helpers --------------------------------------------------------------
 function h(tag, attrs, ...children) {
@@ -252,11 +252,14 @@ function swatch(p) {
   return "";
 }
 
-async function loadStatuses(ids) {
-  const missing = ids.filter((id) => !cache.statuses.has(String(id)));
-  for (let i = 0; i < missing.length; i += 100) {
-    const batch = missing.slice(i, i + 100);
-    const { statuses } = await api(`/api/statuses?ids=${encodeURIComponent(batch.join(","))}`);
+// Stage rows, from the browser's copy, else from the server: it answers with a row any page or the scheduler read in
+// the last few minutes, or asks Timeline. `again` asks the server also for rows the browser has (a page that re-reads
+// itself); `fresh` makes the server ask Timeline for every row (the Refresh button sets it for its round).
+async function loadStatuses(ids, { again = false, fresh = cache.statusesFresh } = {}) {
+  const ask = [...new Set(ids.map(String))].filter((id) => again || fresh || !cache.statuses.has(id));
+  for (let i = 0; i < ask.length; i += 100) {
+    const batch = ask.slice(i, i + 100);
+    const { statuses } = await api(`/api/statuses?ids=${encodeURIComponent(batch.join(","))}${fresh ? "&fresh=1" : ""}`);
     for (const s of statuses) cache.statuses.set(String(s.issue_id), s);
   }
   return ids.map((id) => cache.statuses.get(String(id)));
@@ -1595,7 +1598,8 @@ async function showTask(issue, force) {
     h("div", { class: "head-info" },
     h("div", { class: "title-line" },
       h("span", { class: "issue" }, `#${task.issue_id}`),
-      h("h2", {}, task.title || "(no title)"), openInTimeline(task.issue_id, link || task.url)),
+      // The ↗ sits inside the title so it follows its last word instead of wrapping onto a line of its own.
+      h("h2", {}, task.title || "(no title)", openInTimeline(task.issue_id, link || task.url))),
     h("div", { class: "facts" },
       jiraBoard ? h("span", { class: "jira-head", title: "Status on your Jira board. The pencil moves the card or adds the task to the board." },
         jiraCard ? null : h("span", { class: "chip" }, "Not on Jira board"),
@@ -4505,21 +4509,29 @@ async function showReleases(force) {
 }
 
 // ---- today: dev workspace -------------------------------------------------
-// Ticket-centric full-width view: each ticket appears ONCE in the Main Area
-// (In Development, Ready to Ship / Release Action, On QA — Watch / Follow-Up),
-// paired with Coming Up (Upcoming Release Dates + Up Next Queue) on the right.
-// Workflows and raw planner changes stay on their own tabs.
+// One ticket-centric view of your work. Each ticket appears once, in the first section that fits it (todaySection):
+// Active Development, Ready to Ship / Release Action, On QA, To Do & Planned Next; On QA is drawn on top. Upcoming
+// Releases lists Timeline's Roadmap dates of this week and the next. The page joins the other pages' data (planner,
+// Jira board, Coverage and Releases reports, PR check, workflows) with /api/today/context (local checkouts, the
+// latest activity of watched tasks). Timeline's Roadmap (/api/today/roadmap) costs a Timeline request per project, so
+// it arrives on its own and never holds the page up. Workflows and raw planner changes stay on their own tabs.
 const todayView = {
   query: "",
   root: null,
   draw: null,
-  data: null,
-  jiraCards: new Map(),
-  checking: new Set(),
-  starting: new Set(),
+  data: null,           // this visit's data; null while it loads, so nothing redraws before it is there
+  checking: new Set(),  // the reports being rebuilt from the page's Check buttons
+  starting: new Set(),  // the tickets whose → In Progress is on its way
+  open: new Set(),      // the tickets whose latest comment is shown whole
+  timer: null,          // the next re-read
 };
+const TODAY_REFRESH_MS = 5 * 60 * 1000;  // the page re-reads itself this often while it is open
+const TODAY_STATUS_WAIT_MS = 400;        // the stage rows usually come from the server's recent copy within this
+const redrawToday = () => { if (todayView.draw) todayView.draw(); };
 
 const DEV_JIRA = new Set(["In Progress", "In Dev"]);
+// Flags (Releases, Coverage) that say Timeline's stage is behind where the code or the release notes are.
+const TIMELINE_BEHIND = ["on_qa_before_qa", "released_not_live", "shipped_not_live", "stage_behind"];
 const SHIP_JIRA = new Set(["Dev Done", "Ready for QA", "Ready for Release"]);
 const NEXT_JIRA = new Set(["To Do"]);
 
@@ -4530,13 +4542,6 @@ function daysSinceIso(iso) {
   return Math.max(0, Math.floor((Date.now() - d.getTime()) / 86400000));
 }
 
-function todayTicketUrl(issue, rec) {
-  return (rec && (rec.url || (rec.plan && rec.plan.url)))
-    || timelineUrls.get(String(issue))
-    || releaseTicketUrl(issue, rec && rec.rel)
-    || null;
-}
-
 function todayDeadlineRank(deadline, flag) {
   if (flag === "overdue") return 0;
   if (flag === "due today") return 1;
@@ -4544,19 +4549,35 @@ function todayDeadlineRank(deadline, flag) {
   return deadline ? 3 : 4;
 }
 
+const todayHot = (rec) => Boolean(rec.act && rec.act.last_comment && rec.act.last_comment.after_me);
+
 function todayReadiness(rec) {
-  const status = rec.status;
-  const plan = rec.plan;
-  const guardRow = rec.guardRow;
+  const { status, plan, guardRow } = rec;
   if (plan && plan.state === "late") return ["Late", "bad"];
   if (guardRow && guardRow.level === "missing") return ["Missing PR", "bad"];
   if (rec.cov && rec.cov.state === "dropped") return ["Dropped", "bad"];
   if (status && status.release_state === "qa blocked") return ["QA blocked", "bad"];
   if (status && status.release_state === "live") return ["Live", "ok"];
   if (status && status.qa_approved) return ["Ready", "ok"];
-  if ((rec.card && rec.card.status === "On QA") || (status && status.release_state === "in qa")) return ["On QA", "warn"];
+  if (rec.jira === JIRA_ON_QA || (status && status.release_state === "in qa")) return ["On QA", "warn"];
   if (guardRow && guardRow.level === "warn") return ["PR open", "warn"];
   return ["Dev", ""];
+}
+
+// The one section a ticket is shown in: the first that fits, in this order (null: none, it stays off the page).
+function todaySection(rec) {
+  const col = rec.jira;
+  const stage = rec.status && rec.status.release_state;
+  const nowInDev = rec.planTask && rec.planTask.periodKey === "now" && (!rec.status || stage === "before qa")
+    && (!col || (!SHIP_JIRA.has(col) && col !== JIRA_ON_QA && col !== "Done"));
+  if (DEV_JIRA.has(col) || rec.checkouts.length || nowInDev) return "dev";
+  const qaApproved = Boolean(rec.status && rec.status.qa_approved && stage !== "live");
+  const prAction = Boolean(rec.guardRow && (rec.guardRow.level === "missing" || rec.guardRow.level === "warn"));
+  const releaseIssue = rec.qaDiffs.length || rec.covDropped || rec.covFlags.length || rec.relFlags.length || rec.planChecks.length;
+  if (SHIP_JIRA.has(col) || qaApproved || prAction || releaseIssue) return "ship";
+  if (col === JIRA_ON_QA || stage === "in qa" || stage === "qa blocked") return "qa";
+  if (NEXT_JIRA.has(col) || (rec.planTask && rec.planTask.periodKey === "next")) return "next";
+  return null;
 }
 
 function buildTodayModel(data) {
@@ -4599,27 +4620,28 @@ function buildTodayModel(data) {
     }
   }
 
-  // QA server vs Jira sync map (from Releases report).
+  // QA server vs Jira (the Releases report's QA server line).
   const qaDiffs = new Map(); // issue -> [{ repo, why }]
   if (relReport) {
     const sync = qaJiraSync(relReport);
     for (const [repo, s] of sync) {
       for (const issue of s.behindQa) {
         const list = qaDiffs.get(String(issue)) || [];
-        list.push({ repo, why: `In ${s.release.tag}, Jira still before ${JIRA_ON_QA}` });
+        list.push({ repo, kind: "behind", why: `In ${s.release.tag}, Jira still before ${JIRA_ON_QA}` });
         qaDiffs.set(String(issue), list);
       }
       for (const issue of s.notListed) {
         const list = qaDiffs.get(String(issue)) || [];
-        list.push({ repo, why: `Jira says ${JIRA_ON_QA}, not listed in ${s.release.tag}` });
+        list.push({ repo, kind: "unlisted", why: `Jira says ${JIRA_ON_QA}, not listed in ${s.release.tag}` });
         qaDiffs.set(String(issue), list);
       }
     }
   }
 
-  // Collect all candidate issue IDs.
+  // Every ticket that might belong on the page. The Jira columns come from the shared live copy (jiraStatuses), so a
+  // move with a Jira pencil on this page puts the ticket in its new section at the next redraw.
   const allIds = new Set([
-    ...cardsById.keys(),
+    ...jiraStatuses.keys(),
     ...plannerById.keys(),
     ...checkoutByIssue.keys(),
     ...qaDiffs.keys(),
@@ -4636,13 +4658,14 @@ function buildTodayModel(data) {
 
   const recordFor = (issue) => {
     const card = cardsById.get(issue) || null;
+    const jira = jiraStatuses.get(issue) || null;
     const planTask = plannerById.get(issue) || null;
     const cov = covById.get(issue) || null;
     const rel = relById.get(issue) || null;
     const relAny = rel || relIgnoredById.get(issue) || null;
     const status = cache.statuses.get(issue) || (relAny && relAny.timeline) || (cov && cov.timeline) || null;
     const baseGuard = (cache.guard && cache.guard.rows && cache.guard.rows.get(issue)) || null;
-    const guardRow = baseGuard ? withLivePrs(baseGuard) : null;
+    const guardRow = baseGuard ? withLivePrs(baseGuard) : null;  // its checks already carry the live PR lists
     const act = activity[issue] || null;
     const cos = checkoutByIssue.get(issue) || [];
     const diffs = qaDiffs.get(issue) || [];
@@ -4652,8 +4675,7 @@ function buildTodayModel(data) {
     const deadline = (planTask && planTask.deadline) || (status && status.deadline) || null;
     const deadlineFlag = (planTask && planTask.deadline_flag) || null;
     const support = Boolean((planTask && planTask.support) || (card && card.support));
-    const plan = (rel && rel.plan) || (cov && cov.plan)
-      || (status && status.release_date ? { date: status.release_date, state: status.release_state === "live" ? "live" : status.qa_approved ? "ready" : status.release_state === "in qa" ? "on_qa" : status.release_state === "qa blocked" ? "blocked" : "dev" } : null);
+    const plan = (rel && rel.plan) || (cov && cov.plan) || (status && status.plan) || null;
     const prChecks = guardRow ? guardRow.sections.flatMap((s) => s.checks.filter((c) => c.level === "missing" || c.level === "warn")) : [];
     const branches = [];
     for (const co of cos) if (co.branch) branches.push({ repo: co.repo, branch: co.branch, local: true, dirty: co.dirty, ahead: co.ahead });
@@ -4679,10 +4701,10 @@ function buildTodayModel(data) {
       const activeSecs = (guardRow.sections || []).filter((s) => s.level !== "none" && s.level !== "unknown");
       if (activeSecs.length >= 2) {
         const secState = (s) => {
-          const prs = (s.checks || []).map((c) => todayLiveCheck(guardRow, c));
-          if (prs.some((c) => c.level === "missing")) return "missing PR";
-          if (prs.some((c) => c.pr && c.pr.state === "open")) return "PR open";
-          if (prs.some((c) => c.pr && c.pr.state === "merged")) return "merged";
+          const checks = s.checks || [];
+          if (checks.some((c) => c.level === "missing")) return "missing PR";
+          if (checks.some((c) => c.pr && c.pr.state === "open")) return "PR open";
+          if (checks.some((c) => c.pr && c.pr.state === "merged")) return "merged";
           return s.level === "ok" ? "ok" : null;
         };
         const states = activeSecs.map((s) => ({ repo: todayShortRepo(s.repo), state: secState(s) })).filter((x) => x.state);
@@ -4704,77 +4726,43 @@ function buildTodayModel(data) {
     const relFlags = rel && noteAttention(rel) ? (rel.flags || []).filter((f) => NOTE_LOUD.includes(f.level)) : [];
     const pChecks = rel ? planChecks(rel) : [];
     const wf = wfById.get(issue) || null;
+    // The QA release that lists it now (the newest), and the first one of that unbroken run.
     const qaTags = [];
     if (relAny && relAny.repos) {
       for (const [repo, info] of Object.entries(relAny.repos)) {
-        if (info && info.state === "on_qa" && info.since && info.since.tag) {
-          qaTags.push({ repo, tag: info.since.tag });
+        if (info && info.state === "on_qa" && info.last_qa && info.last_qa.tag) {
+          qaTags.push({ repo, tag: info.last_qa.tag, since: info.since && info.since.tag });
         }
       }
     }
-    const isClosedOrDone = (card && card.status === "Done") && !(guardRow && (guardRow.level === "missing" || guardRow.level === "warn")) && !diffs.length && !covDropped && !covFlags.length && !relFlags.length;
-    const isLiveQuiet = (status && status.release_state === "live") && !(guardRow && guardRow.level === "warn") && !diffs.length && !covDropped && !covFlags.length && !relFlags.length;
+    // What the Ready to Ship row offers: Jira to On QA when a QA release lists it while the card is before On QA, and
+    // a link to Timeline when its stage is behind the release notes, the commits or qa-release (we never write Timeline).
+    const jiraToQa = diffs.some((d) => d.kind === "behind");
+    const timelineBehind = relFlags.some((f) => TIMELINE_BEHIND.includes(f.key)) || covFlags.some((f) => TIMELINE_BEHIND.includes(f.key))
+      || prChecks.some((c) => c.level === "warn" && !c.pr && c.base === "qa-release");
+    const loud = Boolean(diffs.length || covDropped || covFlags.length || relFlags.length);
+    const done = jira === "Done" && !loud && !(guardRow && (guardRow.level === "missing" || guardRow.level === "warn"));
+    const liveQuiet = Boolean(status && status.release_state === "live") && !loud && !(guardRow && guardRow.level === "warn");
     return {
-      issue, title, url, card, planTask, cov, rel, status, guardRow, prChecks, act, checkouts: cos, qaDiffs: diffs,
+      issue, title, url, card, jira, jiraSince: card && card.status === jira ? card.since : null,
+      planTask, cov, rel, status, guardRow, prChecks, act, checkouts: cos, qaDiffs: diffs,
       deadline, deadlineFlag, support, plan, branches, missingQaCommits, commitStats, crossRepoNote, drafts,
-      covFlags, covDropped, relFlags, planChecks: pChecks, wf, qaTags, isClosedOrDone, isLiveQuiet,
+      covFlags, covDropped, relFlags, planChecks: pChecks, wf, qaTags, quiet: done || liveQuiet, jiraToQa, timelineBehind,
     };
   };
 
-  const inDev = [];
-  const readyToShip = [];
-  const onQa = [];
-  const placed = new Set();
-
-  // Pass 1: In Development (Jira In Progress / In Dev, checked-out branch, or Planner Now still in dev)
-  for (const id of allIds) {
-    const rec = recordFor(id);
-    if (rec.isClosedOrDone || rec.isLiveQuiet) continue;
-    const jiraCol = rec.card ? rec.card.status : null;
-    const inDevJira = jiraCol && DEV_JIRA.has(jiraCol);
-    const hasCheckout = rec.checkouts.length > 0;
-    const inDevNow = rec.planTask && rec.planTask.periodKey === "now"
-      && (!rec.status || rec.status.release_state === "before qa")
-      && (!jiraCol || (!SHIP_JIRA.has(jiraCol) && jiraCol !== "On QA" && jiraCol !== "Done"));
-    if (inDevJira || hasCheckout || inDevNow) {
-      inDev.push(rec);
-      placed.add(id);
-    }
+  // Each ticket's record once; the sections take the ones with something to show, the Roadmap all of them.
+  const records = [...allIds].map(recordFor);
+  const sections = { dev: [], ship: [], qa: [], next: [] };
+  for (const rec of records) {
+    const key = rec.quiet ? null : todaySection(rec);
+    if (key) sections[key].push(rec);
   }
+  const { dev: inDev, ship: readyToShip, qa: onQa, next: upNext } = sections;
 
-  // Pass 2: Ready to Ship / Release Action (once, not already in In Development)
-  for (const id of allIds) {
-    if (placed.has(id)) continue;
-    const rec = recordFor(id);
-    if (rec.isClosedOrDone || rec.isLiveQuiet) continue;
-    const jiraCol = rec.card ? rec.card.status : null;
-    const shipJira = jiraCol && SHIP_JIRA.has(jiraCol);
-    const qaApproved = Boolean(rec.status && rec.status.qa_approved && rec.status.release_state !== "live");
-    const hasPrAction = Boolean(rec.guardRow && (rec.guardRow.level === "missing" || rec.guardRow.level === "warn"));
-    const hasReleaseIssue = rec.qaDiffs.length > 0 || rec.covDropped || rec.covFlags.length > 0 || rec.relFlags.length > 0 || rec.planChecks.length > 0;
-    if (shipJira || qaApproved || hasPrAction || hasReleaseIssue) {
-      readyToShip.push(rec);
-      placed.add(id);
-    }
-  }
-
-  // Pass 3: On QA — Watch / Follow-Up (compact, not already placed above)
-  for (const id of allIds) {
-    if (placed.has(id)) continue;
-    const rec = recordFor(id);
-    if (rec.isClosedOrDone || rec.isLiveQuiet) continue;
-    const jiraCol = rec.card ? rec.card.status : null;
-    const st = rec.status && rec.status.release_state;
-    if (jiraCol === "On QA" || st === "in qa" || st === "qa blocked") {
-      onQa.push(rec);
-      placed.add(id);
-    }
-  }
-
-  // Sorting for Main Area
   inDev.sort((a, b) => {
-    const aHot = a.checkouts.length ? 0 : (a.act && a.act.last_comment && a.act.last_comment.after_me) ? 1 : 2;
-    const bHot = b.checkouts.length ? 0 : (b.act && b.act.last_comment && b.act.last_comment.after_me) ? 1 : 2;
+    const aHot = a.checkouts.length ? 0 : todayHot(a) ? 1 : 2;
+    const bHot = b.checkouts.length ? 0 : todayHot(b) ? 1 : 2;
     return aHot - bHot || todayDeadlineRank(a.deadline, a.deadlineFlag) - todayDeadlineRank(b.deadline, b.deadlineFlag)
       || String(a.deadline || "9999").localeCompare(String(b.deadline || "9999"));
   });
@@ -4792,68 +4780,30 @@ function buildTodayModel(data) {
       const ds = Object.values(r.rel.repos).map((x) => x.days_on_qa).filter((n) => typeof n === "number");
       if (ds.length) return Math.max(...ds);
     }
-    if (r.card && r.card.status === "On QA" && r.card.since) return daysSinceIso(r.card.since);
-    return null;
+    return r.jira === JIRA_ON_QA ? daysSinceIso(r.jiraSince) : null;
   };
   onQa.forEach((r) => { r.daysOnQa = qaDays(r); });
   onQa.sort((a, b) => {
     const ab = a.status && a.status.release_state === "qa blocked" ? 0 : 1;
     const bb = b.status && b.status.release_state === "qa blocked" ? 0 : 1;
     if (ab !== bb) return ab - bb;
-    const ar = a.act && a.act.last_comment && a.act.last_comment.after_me ? 0 : 1;
-    const br = b.act && b.act.last_comment && b.act.last_comment.after_me ? 0 : 1;
+    const ar = todayHot(a) ? 0 : 1;
+    const br = todayHot(b) ? 0 : 1;
     if (ar !== br) return ar - br;
     return (b.daysOnQa ?? -1) - (a.daysOnQa ?? -1);
   });
 
-  // Right Panel A: Upcoming Release Dates (Roadmap) — this week + next week only
-  // (Monday of this week through Sunday of next week), including dates with no task assigned to you.
-  const nowDay = new Date();
-  nowDay.setHours(0, 0, 0, 0);
-  const thisMon = new Date(nowDay);
-  thisMon.setDate(nowDay.getDate() - ((nowDay.getDay() + 6) % 7));
-  const nextMon = new Date(thisMon);
-  nextMon.setDate(thisMon.getDate() + 7);
-  const nextSun = new Date(thisMon);
-  nextSun.setDate(thisMon.getDate() + 13);
-  const isoDay = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-  const startIso = isoDay(thisMon);
-  const nextMonIso = isoDay(nextMon);
-  const endIso = isoDay(nextSun);
+  // Upcoming Releases: every release on Timeline's Roadmap with its tasks (everyone's, not live yet), as the release
+  // columns of its Roadmap page show them; your tickets carry their record and come first. A passed date is late.
+  const recById = new Map(records.map((r) => [r.issue, r]));
+  const roadmap = ((data.roadmap && data.roadmap.releases) || []).map((r) => ({
+    release: r.release,
+    date: r.date,
+    days: r.date ? planDays({ date: r.date }) : null,
+    tasks: r.tasks.map((t) => ({ ...t, rec: recById.get(String(t.issue_number)) || null }))
+      .sort((a, b) => (a.rec ? 0 : 1) - (b.rec ? 0 : 1)),
+  }));
 
-  const byDate = new Map();
-  for (const rd of (data.context && data.context.release_dates) || []) {
-    if (!rd || !rd.date || rd.date < startIso || rd.date > endIso) continue;
-    byDate.set(rd.date, { date: rd.date, teamTotal: rd.total || 0, items: [] });
-  }
-  for (const id of allIds) {
-    const rec = recordFor(id);
-    if (!rec.plan || !rec.plan.date || PLAN_DONE.includes(rec.plan.state)) continue;
-    if (rec.plan.date < startIso || rec.plan.date > endIso) continue;
-    const entry = byDate.get(rec.plan.date) || { date: rec.plan.date, teamTotal: 0, items: [] };
-    entry.items.push(rec);
-    byDate.set(rec.plan.date, entry);
-  }
-  const roadmap = [...byDate.values()]
-    .sort((a, b) => a.date.localeCompare(b.date))
-    .map((entry) => ({
-      date: entry.date,
-      week: entry.date < nextMonIso ? "This week" : "Next week",
-      days: planDays({ date: entry.date }),
-      teamTotal: entry.teamTotal,
-      items: entry.items.sort((a, b) => Number(a.issue) - Number(b.issue)),
-    }));
-
-  // Right Panel B: Up Next Queue (Jira To Do + Planner Next not already in Main Area)
-  const upNext = [];
-  for (const id of allIds) {
-    if (placed.has(id)) continue;
-    const rec = recordFor(id);
-    if (rec.isClosedOrDone || rec.isLiveQuiet) continue;
-    const isTodo = rec.card && NEXT_JIRA.has(rec.card.status);
-    const isNext = rec.planTask && rec.planTask.periodKey === "next";
-    if (isTodo || isNext) upNext.push(rec);
-  }
   upNext.sort((a, b) => {
     const dr = todayDeadlineRank(a.deadline, a.deadlineFlag) - todayDeadlineRank(b.deadline, b.deadlineFlag);
     if (dr !== 0) return dr;
@@ -4870,7 +4820,7 @@ function todayMatches(rec, q) {
   if (!q) return true;
   const hay = [
     rec.issue, rec.title,
-    rec.card && rec.card.status,
+    rec.jira,
     rec.status && rec.status.stage_status,
     rec.wf && rec.wf.step_title,
     rec.wf && rec.wf.status && rec.wf.status.label,
@@ -4897,7 +4847,29 @@ function todayShortRepo(name) {
   return String(name || "").replace(/^duell-/, "");
 }
 
-function todayPrHealth(health) {
+// A ticket's number and title (both open the task page), its ↗ to Timeline and the support badge.
+function todayTitleLine(rec, ...extra) {
+  return h("div", { class: "tdd-title-line" },
+    h("a", { class: "tdd-issue", href: `#/task/${rec.issue}` }, `#${rec.issue}`),
+    h("a", { class: "tdd-title", href: `#/task/${rec.issue}` }, rec.title),
+    openInTimeline(rec.issue, releaseTicketUrl(rec.issue, rec)),
+    rec.support ? supportBadge(true) : null,
+    extra);
+}
+
+// A PR's number, linked to GitHub only when its URL is a GitHub https link.
+function todayPrLink(pr) {
+  if (!pr || !pr.number) return null;
+  return pr.url && /^https:\/\//.test(pr.url)
+    ? h("a", { class: "tdd-pr-link", href: pr.url, target: "_blank", rel: "noopener noreferrer" }, `#${pr.number} ↗`)
+    : h("span", { class: "tdd-pr-link" }, `#${pr.number}`);
+}
+
+// An open PR's draft, conflict, CI and review state, from the live list of open PRs (/api/pr/open).
+function todayPrHealth(row, check) {
+  const pr = check.pr;
+  const live = pr && pr.state === "open" && openPrs.map.get(openPrKey(check.repo, row.issue_id, check.base));
+  const health = live && live.number === pr.number ? live.health : null;
   if (!health) return null;
   const items = [];
   if (health.draft) items.push(["draft", "muted"]);
@@ -4911,51 +4883,31 @@ function todayPrHealth(health) {
     h("span", { class: `tdd-hp ${tone}` }, text)));
 }
 
-function todayLiveCheck(row, check) {
-  const key = openPrKey(check.repo, row.issue_id, check.base);
-  const merged = openPrs.merged.get(key);
-  if (merged && (!check.pr || check.pr.number === merged.number || check.pr.state === "open")) {
-    return { ...check, level: "ok", can_create: false, pr: { number: merged.number, url: merged.url, state: "merged" } };
-  }
-  if (openPrs.closed.has(key) && check.pr && check.pr.state === "open") {
-    return { ...check, level: "missing", can_create: !check.no_branch, pr: null };
-  }
-  const live = openPrs.map.get(key);
-  if (live && (!check.pr || check.pr.state === "open")) {
-    return {
-      ...check,
-      level: check.pr ? check.level : "warn",
-      can_create: false,
-      pr: { number: live.number, url: live.url, state: "open", health: live.health || null },
-    };
-  }
-  return check;
-}
-
-function todayPrItem(row, rawCheck, title, onChange) {
-  const check = todayLiveCheck(row, rawCheck);
+// One check of the PR guard as a line: repo, PR (or what is missing), health, refresh and Create PR. `check` comes from
+// rec.guardRow, which withLivePrs has already brought up to date.
+function todayPrItem(row, check, title, onChange) {
   const key = openPrKey(check.repo, row.issue_id, check.base);
   const pr = check.pr;
   const target = ENV_LABEL[check.base] || check.base;
   const mark = check.level === "ok" ? "✓" : check.level === "warn" ? "!" : "✕";
-  const link = pr && pr.url && /^https:\/\//.test(pr.url)
-    ? h("a", { class: "tdd-pr-link", href: pr.url, target: "_blank", rel: "noopener noreferrer" }, `#${pr.number} ↗`)
-    : pr && pr.number ? h("span", { class: "tdd-pr-link" }, `#${pr.number}`) : null;
-  const state = pr
-    ? (pr.state === "merged" ? "merged" : "open")
-    : (check.no_branch ? "no branch" : "missing");
+  const link = todayPrLink(pr);
+  // As the task page's PR box says it: the PR's state, else what is missing, else the check's own words.
+  const what = pr ? (pr.state === "merged" ? "merged" : "open")
+    : check.level === "missing" ? (check.no_branch ? "no PR, and no branch yet" : "no PR yet")
+    : check.message.charAt(0).toLowerCase() + check.message.slice(1);
   const busy = openPrs.refreshing.has(key);
   const refresh = pr && pr.state === "open" && pr.number
     ? h("button", { type: "button", class: "pr-refresh tdd-pr-refresh", disabled: busy,
-      title: `Refresh PR #${pr.number} from GitHub`,
+      "aria-label": `Refresh PR #${pr.number} status`, "aria-busy": busy ? "true" : null,
+      title: `Refresh PR #${pr.number} status from GitHub`,
       onclick: () => refreshPrStatus(check.repo, row.issue_id, check.base, pr.number) },
-      busy ? spinner() : "↻")
+      busy ? spinner() : h("span", { "aria-hidden": "true" }, "↻"))
     : null;
   const create = check.can_create && !openPrs.loaded
     ? h("span", { class: "tdd-muted" }, "checking…")
     : check.can_create
       ? h("button", { type: "button", class: "btn small tdd-create-btn",
-        title: `Create PR in ${check.repo} into ${check.base}`,
+        title: `Create a PR in ${check.repo} into ${check.base}`,
         onclick: async (e) => {
           e.target.disabled = true;
           const made = await createPr(check.repo, row.issue_id, title || row.title, check.base);
@@ -4966,25 +4918,46 @@ function todayPrItem(row, rawCheck, title, onChange) {
   return h("div", { class: `tdd-pr ${check.level}`, title: `${check.repo} (${check.base}): ${check.message}` },
     h("span", { class: `tdd-pr-mark ${check.level}` }, mark),
     h("span", { class: "tdd-pr-repo" }, todayShortRepo(check.repo)),
-    link || h("span", { class: "tdd-pr-state" }, state),
-    link ? h("span", { class: "tdd-muted" }, `${target} · ${state}`) : h("span", { class: "tdd-muted" }, target),
-    pr && pr.state === "open" ? todayPrHealth(pr.health) : null,
+    link,
+    h("span", { class: `tdd-pr-text ${check.level}` }, `${target} · ${what}`),
+    todayPrHealth(row, check),
     refresh,
     create);
 }
 
+// The latest comment on one line; a click on its text shows it whole across the row (todayCommentFull), again hides it.
 function todayCommentLine(rec, compact = false) {
   const lc = rec.act && rec.act.last_comment;
   if (!lc) return compact ? h("span", { class: "tdd-muted" }, "No comments yet") : null;
   const hot = Boolean(lc.after_me);
-  const waiting = Boolean(lc.is_me);
+  const open = Boolean(lc.html) && todayView.open.has(rec.issue);
   const text = (lc.body || "").replace(/\*\*|__|`/g, "").replace(/\s+/g, " ").trim();
+  const toggle = () => {
+    if (open) todayView.open.delete(rec.issue); else todayView.open.add(rec.issue);
+    redrawToday();
+    const again = todayView.root && todayView.root.querySelector(`.tdd-comment-text[data-issue="${rec.issue}"]`);
+    if (again) again.focus();
+  };
   return h("div", { class: `tdd-comment${hot ? " hot" : ""}${compact ? " compact" : ""}` },
     hot ? h("span", { class: "tdd-tag warn", title: "Commented after your last comment or commit" }, "Replied") : null,
-    waiting ? h("span", { class: "tdd-waiting", title: "Your comment is the latest — waiting on a reply" }, `Waiting ${ago(lc.at).replace(/\s+ago$/, "")}`) : null,
+    lc.is_me ? h("span", { class: "tdd-waiting", title: "Your comment is the latest: waiting for a reply" }, "Waiting") : null,
     h("span", { class: "tdd-comment-by" }, lc.by),
-    h("span", { class: "tdd-comment-when" }, ago(lc.at)),
-    text ? h("span", { class: "tdd-comment-text", title: text }, text) : null);
+    h("span", { class: "tdd-comment-when", title: niceTime(lc.at) }, ago(lc.at)),
+    !text ? null : lc.html
+      ? h("button", { type: "button", class: "tdd-comment-text", "data-issue": rec.issue, "aria-expanded": open ? "true" : "false",
+        title: open ? "Hide the comment" : "Read the whole comment", onclick: toggle }, text)
+      : h("span", { class: "tdd-comment-text", title: text }, text));
+}
+
+// The latest comment whole, the last child of its row (it spans every column), while it is open.
+function todayCommentFull(rec) {
+  const lc = rec.act && rec.act.last_comment;
+  if (!lc || !lc.html || !todayView.open.has(rec.issue)) return null;
+  return h("div", { class: "tdd-comment-full" },
+    h("p", { class: "tdd-muted" }, `${lc.by} · ${niceTime(lc.at)}`),
+    richText(lc.html),
+    lc.cut ? h("p", { class: "tdd-muted" }, "The comment goes on: open the task to read the rest.") : null,
+    h("a", { class: "tdd-jump", href: `#/task/${rec.issue}` }, "Open the task →"));
 }
 
 function todayStatusCells(rec, { compact = false } = {}) {
@@ -5011,6 +4984,19 @@ function todayWorkflowLink(wf) {
     "WF: ", label);
 }
 
+// "On the QA server in v1.0.4.5-qa": its QA release per repository.
+function todayQaTag(x) {
+  const since = x.since && x.since !== x.tag ? ` (listed since ${x.since})` : "";
+  return h("span", { class: "tdd-meta-item", title: `On the ${x.repo} QA server in ${x.tag}${since}` },
+    `${todayShortRepo(x.repo)} ${x.tag}`);
+}
+
+const todayDraftTag = (d) => h("span", { class: "tdd-meta-item live", title: `Listed in GitHub draft release ${d.tag} (${d.repo})` },
+  `In draft ${d.tag}`);
+
+// Joins meta items with a middle dot.
+const todayDotted = (items) => items.flatMap((el, i) => (i > 0 ? [h("span", { class: "tdd-meta-sep", "aria-hidden": "true" }, "·"), el] : [el]));
+
 function todayTaskMeta(rec, { includeQaTags = false } = {}) {
   const bits = [];
   if (rec.deadline) {
@@ -5023,49 +5009,26 @@ function todayTaskMeta(rec, { includeQaTags = false } = {}) {
   }
   if (rec.plan && rec.plan.date) {
     const tone = rec.plan.state === "late" ? "bad" : rec.plan.soon ? "warn" : "";
-    bits.push(h("span", { class: `tdd-meta-item ${tone}` }, `Release ${planDate(rec.plan.date)}`));
+    bits.push(h("span", { class: `tdd-meta-item ${tone}`, title: planHint(rec.plan) }, `Release ${planDate(rec.plan.date)}`));
   }
-  if (includeQaTags && rec.qaTags.length) {
-    for (const x of rec.qaTags) {
-      bits.push(h("span", { class: "tdd-meta-item", title: `Currently in ${x.repo} QA release ${x.tag}` },
-        `${todayShortRepo(x.repo)} ${x.tag}`));
-    }
-  }
-  if (rec.commitStats && rec.commitStats.length) {
-    for (const s of rec.commitStats) {
-      const qaText = `${s.onQa}/${s.total}`;
-      const prodText = `${s.onProd}/${s.total}`;
-      const tone = s.onQa < s.total && rec.status && rec.status.release_state !== "before qa" ? "warn" : (s.onProd === s.total ? "ok" : "");
-      bits.push(h("span", { class: `tdd-meta-item ${tone}`, title: `${s.repo} commits: ${s.onQa} of ${s.total} on QA, ${s.onProd} of ${s.total} on production` },
-        `${todayShortRepo(s.repo)} QA ${qaText} · Prod ${prodText}`));
-    }
+  if (includeQaTags) bits.push(...rec.qaTags.map(todayQaTag));
+  for (const s of rec.commitStats) {
+    const tone = s.onQa < s.total && rec.status && rec.status.release_state !== "before qa" ? "warn" : (s.onProd === s.total ? "ok" : "");
+    bits.push(h("span", { class: `tdd-meta-item ${tone}`, title: `${s.repo} commits: ${s.onQa} of ${s.total} on QA, ${s.onProd} of ${s.total} on production` },
+      `${todayShortRepo(s.repo)} QA ${s.onQa}/${s.total} · Prod ${s.onProd}/${s.total}`));
   }
   if (rec.crossRepoNote) {
     bits.push(h("span", { class: "tdd-meta-item warn", title: "Cross-repo sync: duell-admin and duell-pos are at different states" },
       `Sync: ${rec.crossRepoNote}`));
   }
-  if (rec.drafts && rec.drafts.length) {
-    for (const d of rec.drafts) {
-      bits.push(h("span", { class: "tdd-meta-item live", title: `Listed in GitHub draft release ${d.tag} (${d.repo})` },
-        `In draft ${d.tag}`));
-    }
-  }
-  if (rec.card && rec.card.pr_created) {
-    bits.push(h("span", { class: "tdd-meta-item ok" }, "✓ PR on Jira"));
-  }
+  bits.push(...rec.drafts.map(todayDraftTag));
   if (rec.act && rec.act.last_commit && rec.act.last_commit.at) {
     bits.push(h("span", { class: "tdd-meta-item", title: `Last watched commit by ${rec.act.last_commit.by}` },
       `Commit ${ago(rec.act.last_commit.at)}`));
   }
   const wfEl = todayWorkflowLink(rec.wf);
   if (wfEl) bits.push(wfEl);
-  if (!bits.length) return null;
-  const out = [];
-  bits.forEach((el, i) => {
-    if (i > 0) out.push(h("span", { class: "tdd-meta-sep", "aria-hidden": "true" }, "·"));
-    out.push(el);
-  });
-  return h("div", { class: "tdd-meta" }, out);
+  return bits.length ? h("div", { class: "tdd-meta" }, todayDotted(bits)) : null;
 }
 
 function todayRepoProblems(rec) {
@@ -5090,189 +5053,199 @@ function todayRepoProblems(rec) {
   return h("div", { class: "tdd-probs" }, parts);
 }
 
+// The checks of the repositories a ticket uses (a repo it has nothing in is left out).
+const todayGuardChecks = (rec) => (rec.guardRow ? rec.guardRow.sections : [])
+  .filter((section) => section.level !== "none" && section.level !== "unknown")
+  .flatMap((section) => section.checks || []);
+
 function renderDevRow(rec, onChange) {
-  const url = todayTicketUrl(rec.issue, rec);
-  const hot = Boolean(rec.act && rec.act.last_comment && rec.act.last_comment.after_me);
-  const prs = [];
-  if (rec.guardRow) {
-    for (const section of rec.guardRow.sections || []) {
-      if (section.level === "none" || section.level === "unknown") continue;
-      for (const c of section.checks || []) prs.push(todayPrItem(rec.guardRow, c, rec.title, onChange));
-    }
-  }
-  return h("li", { class: `tdd-row tdd-row-dev${rec.checkouts.length ? " current" : ""}${hot ? " hot" : ""}` },
+  const prs = todayGuardChecks(rec).map((c) => todayPrItem(rec.guardRow, c, rec.title, onChange));
+  return h("li", { class: `tdd-row tdd-row-dev${rec.checkouts.length ? " current" : ""}${todayHot(rec) ? " hot" : ""}` },
     h("div", { class: "tdd-cell-task" },
-      h("div", { class: "tdd-title-line" },
-        h("a", { class: "tdd-issue", href: `#/task/${rec.issue}` }, `#${rec.issue}`),
-        h("a", { class: "tdd-title", href: `#/task/${rec.issue}` }, rec.title),
-        openInTimeline(rec.issue, url),
-        rec.support ? h("span", { class: "tdd-tag support", title: "Support task" }, "Support") : null,
+      todayTitleLine(rec,
         rec.checkouts.length ? h("span", { class: "tdd-tag live", title: "Checked out on this machine right now" }, "Active") : null),
       todayTaskMeta(rec),
       todayRepoProblems(rec),
       todayCommentLine(rec)),
     ...todayStatusCells(rec),
-    h("div", { class: "tdd-cell-prs" }, prs.length ? prs : h("span", { class: "tdd-muted" }, "No PRs yet")));
+    h("div", { class: "tdd-cell-prs" }, prs.length ? prs : h("span", { class: "tdd-muted" }, "No PRs yet")),
+    todayCommentFull(rec));
+}
+
+// One problem line of a Ready to Ship row, with a link to the page that explains it. Levels: missing (red ✕), mismatch
+// (red !, Jira and the QA release disagree) and warn (amber !, also any other flag level).
+const TODAY_ISSUE = { missing: ["bad", "missing", "✕"], mismatch: ["bad", "missing", "!"], warn: ["warn", "warn", "!"] };
+function todayIssueLine(level, text, page, repo = null) {
+  const [tone, markTone, mark] = TODAY_ISSUE[level] || TODAY_ISSUE.warn;
+  return h("div", { class: `tdd-issue-line ${tone}` },
+    h("span", { class: `tdd-pr-mark ${markTone}` }, mark),
+    repo ? h("span", { class: "tdd-pr-repo" }, todayShortRepo(repo)) : null,
+    h("span", { class: "tdd-issue-text" }, text,
+      page ? [" ", h("a", { href: `#/${page}`, class: "tdd-jump" }, `${page === "coverage" ? "Coverage" : "Releases"} →`)] : null));
 }
 
 function renderShipRow(rec, onChange) {
-  const url = todayTicketUrl(rec.issue, rec);
-  const actions = [];
-  if (rec.guardRow) {
-    for (const c of rec.prChecks) actions.push(todayPrItem(rec.guardRow, c, rec.title, onChange));
+  const actions = rec.guardRow ? rec.prChecks.map((c) => todayPrItem(rec.guardRow, c, rec.title, onChange)) : [];
+  const busy = todayView.starting.has(rec.issue);
+  if (rec.jiraToQa && jiraColumns.includes(JIRA_ON_QA)) {
+    actions.push(h("button", {
+      type: "button", class: "btn small tdd-act-btn", disabled: busy, "aria-busy": busy ? "true" : null,
+      title: `${rec.jira ? "Move the Jira card" : "Add the task to your Jira board"} to ${JIRA_ON_QA} (and queue it for the Jira bot): a QA release lists it`,
+      onclick: () => moveTodayCard(rec, JIRA_ON_QA),
+    }, busy ? [spinner(), " Moving…"] : `Jira → ${JIRA_ON_QA}`));
   }
-  const issues = [];
-  if (rec.covDropped) {
-    issues.push(h("div", { class: "tdd-issue-line bad" },
-      h("span", { class: "tdd-pr-mark missing" }, "✕"),
-      h("span", {}, "Commit previously on QA or prod is gone"),
-      h("a", { href: "#/coverage", class: "tdd-jump" }, "Coverage →")));
+  const tlUrl = rec.timelineBehind ? releaseTicketUrl(rec.issue, rec) : null;
+  if (tlUrl) {
+    actions.push(h("a", { class: "btn small ghost tdd-act-btn", href: tlUrl, target: "_blank", rel: "noopener noreferrer",
+      title: "Timeline's stage is behind: move it on in Timeline (the desk never changes Timeline)" }, "Update stage in Timeline ↗"));
   }
-  for (const d of rec.qaDiffs) {
-    issues.push(h("div", { class: "tdd-issue-line bad" },
-      h("span", { class: "tdd-pr-mark missing" }, "!"),
-      h("span", { class: "tdd-pr-repo" }, todayShortRepo(d.repo)),
-      h("span", {}, d.why),
-      h("a", { href: "#/releases", class: "tdd-jump" }, "Releases →")));
-  }
-  for (const f of rec.relFlags) {
-    issues.push(h("div", { class: `tdd-issue-line ${f.level === "missing" ? "bad" : "warn"}` },
-      h("span", { class: `tdd-pr-mark ${f.level === "missing" ? "missing" : "warn"}` }, f.level === "missing" ? "✕" : "!"),
-      h("span", {}, f.text),
-      h("a", { href: "#/releases", class: "tdd-jump" }, "Releases →")));
-  }
-  for (const f of rec.covFlags) {
-    issues.push(h("div", { class: `tdd-issue-line ${f.level === "missing" ? "bad" : "warn"}` },
-      h("span", { class: `tdd-pr-mark ${f.level === "missing" ? "missing" : "warn"}` }, f.level === "missing" ? "✕" : "!"),
-      h("span", {}, f.text),
-      h("a", { href: "#/coverage", class: "tdd-jump" }, "Coverage →")));
-  }
-  for (const msg of rec.planChecks) {
-    issues.push(h("div", { class: "tdd-issue-line warn" },
-      h("span", { class: "tdd-pr-mark warn" }, "!"),
-      h("span", {}, msg)));
-  }
+  const issues = [
+    rec.covDropped ? todayIssueLine("missing", "Commit previously on QA or prod is gone", "coverage") : null,
+    ...rec.qaDiffs.map((d) => todayIssueLine("mismatch", d.why, "releases", d.repo)),
+    ...rec.relFlags.map((f) => todayIssueLine(f.level, f.text, "releases")),
+    ...rec.covFlags.map((f) => todayIssueLine(f.level, f.text, "coverage")),
+    ...rec.planChecks.map((msg) => todayIssueLine("warn", msg, null)),
+  ].filter(Boolean);
   const urgent = rec.covDropped || (rec.guardRow && rec.guardRow.level === "missing") || rec.qaDiffs.length > 0
     || rec.relFlags.some((f) => f.level === "missing") || rec.covFlags.some((f) => f.level === "missing");
   return h("li", { class: `tdd-row tdd-row-ship ${urgent ? "urgent" : "warn"}` },
     h("div", { class: "tdd-cell-task" },
-      h("div", { class: "tdd-title-line" },
-        h("a", { class: "tdd-issue", href: `#/task/${rec.issue}` }, `#${rec.issue}`),
-        h("a", { class: "tdd-title", href: `#/task/${rec.issue}` }, rec.title),
-        openInTimeline(rec.issue, url),
-        rec.support ? h("span", { class: "tdd-tag support" }, "Support") : null),
+      todayTitleLine(rec),
       todayTaskMeta(rec, { includeQaTags: true }),
       todayRepoProblems(rec),
       issues.length ? h("div", { class: "tdd-issues" }, issues) : null,
       todayCommentLine(rec)),
     ...todayStatusCells(rec),
-    h("div", { class: "tdd-cell-action" }, actions.length ? actions : h("span", { class: "tdd-muted" }, "Update Jira / Timeline")));
+    h("div", { class: "tdd-cell-action" }, actions.length ? actions
+      : h("span", { class: "tdd-muted", title: "Nothing to do from here: follow the links on the left" }, "–")),
+    todayCommentFull(rec));
 }
 
 function renderQaRow(rec) {
-  const url = todayTicketUrl(rec.issue, rec);
   const blocked = Boolean(rec.status && rec.status.release_state === "qa blocked");
-  const hot = Boolean(rec.act && rec.act.last_comment && rec.act.last_comment.after_me);
-  const prs = [];
-  if (rec.guardRow) {
-    for (const section of rec.guardRow.sections || []) {
-      if (section.level === "none" || section.level === "unknown") continue;
-      for (const c of section.checks || []) if (c.pr) prs.push(c);
-    }
-  }
-  const sub = [];
-  for (const raw of prs) {
-    const c = todayLiveCheck(rec.guardRow, raw);
-    sub.push(h("span", { class: "tdd-qa-pr" },
-      h("span", { class: "tdd-prob-repo" }, todayShortRepo(c.repo)),
-      c.pr && c.pr.url ? h("a", { class: "tdd-pr-link", href: c.pr.url, target: "_blank", rel: "noopener noreferrer" }, `#${c.pr.number} ↗`) : (c.pr ? `#${c.pr.number}` : null),
-      c.pr && c.pr.state === "open" ? todayPrHealth(c.pr.health) : null));
-  }
-  if (rec.crossRepoNote) {
-    sub.push(h("span", { class: "tdd-meta-item warn" }, `Sync: ${rec.crossRepoNote}`));
-  }
-  if (rec.drafts && rec.drafts.length) {
-    for (const d of rec.drafts) sub.push(h("span", { class: "tdd-meta-item live" }, `In draft ${d.tag}`));
-  }
+  const sub = todayGuardChecks(rec).filter((c) => c.pr).map((c) => h("span", { class: "tdd-qa-pr" },
+    h("span", { class: "tdd-prob-repo" }, todayShortRepo(c.repo)),
+    todayPrLink(c.pr),
+    todayPrHealth(rec.guardRow, c)));
+  if (rec.crossRepoNote) sub.push(h("span", { class: "tdd-meta-item warn" }, `Sync: ${rec.crossRepoNote}`));
+  sub.push(...rec.drafts.map(todayDraftTag));
   const wfEl = todayWorkflowLink(rec.wf);
   if (wfEl) sub.push(wfEl);
-  const subLine = sub.length ? h("div", { class: "tdd-qa-sub" }, sub.flatMap((el, i) => (i > 0 ? [h("span", { class: "tdd-meta-sep" }, "·"), el] : [el]))) : null;
-  return h("li", { class: `tdd-row tdd-row-qa${blocked ? " blocked" : ""}${hot ? " hot" : ""}` },
+  return h("li", { class: `tdd-row tdd-row-qa${blocked ? " blocked" : ""}${todayHot(rec) ? " hot" : ""}` },
     h("div", { class: "tdd-cell-task" },
-      h("div", { class: "tdd-title-line" },
-        h("a", { class: "tdd-issue", href: `#/task/${rec.issue}` }, `#${rec.issue}`),
-        h("a", { class: "tdd-title", href: `#/task/${rec.issue}` }, rec.title),
-        openInTimeline(rec.issue, url),
-        rec.support ? h("span", { class: "tdd-tag support" }, "S") : null,
-        blocked ? h("span", { class: "tdd-tag bad" }, "Blocked") : null),
-      subLine),
+      todayTitleLine(rec, blocked ? h("span", { class: "tdd-tag bad" }, "Blocked") : null),
+      sub.length ? h("div", { class: "tdd-qa-sub" }, todayDotted(sub)) : null),
     h("div", { class: "tdd-cell-comment" }, todayCommentLine(rec, true)),
-    ...todayStatusCells(rec, { compact: true }));
+    ...todayStatusCells(rec, { compact: true }),
+    todayCommentFull(rec));
 }
 
-async function startTodayTask(rec, onReload) {
+// A row's Jira button (→ In Progress, Jira → On QA): moves the card (or adds the task) on the Jira board, saved locally
+// and queued for the Jira bot like a pencil pick. A move to another column clears the card's "PR created" flag.
+async function moveTodayCard(rec, status) {
   if (todayView.starting.has(rec.issue)) return;
-  todayView.starting.add(rec.issue);
-  if (todayView.draw) todayView.draw();
+  const issue = rec.issue;
+  todayView.starting.add(issue);
+  redrawToday();
   try {
-    if (rec.card) {
-      await postJson(`/api/jira/cards/${encodeURIComponent(rec.issue)}/move`, { status: "In Progress" });
-    } else {
-      await postJson("/api/jira/cards", { issue: rec.issue, status: "In Progress" });
-    }
-    toast(`#${rec.issue} moved to In Progress.`);
-    await onReload(false);
-    document.dispatchEvent(new CustomEvent("jira-status", { detail: { issue: rec.issue, status: "In Progress" } }));
+    if (jiraStatuses.get(issue)) await postJson(`/api/jira/cards/${encodeURIComponent(issue)}/move`, { status });
+    else await postJson("/api/jira/cards", { issues: [issue], status });
+    jiraStatuses.set(issue, status);
+    jiraPrCreated.delete(issue);
+    toast(`#${issue} moved to ${status}.`);
+    for (const cell of document.querySelectorAll(".jira-cell")) if (cell.dataset.issue === issue && cell.redraw) cell.redraw();
+    document.dispatchEvent(new CustomEvent("jira-status", { detail: { issue, status, pr: false } }));
   } catch (error) {
     toast(error.message, true);
   } finally {
-    todayView.starting.delete(rec.issue);
-    if (todayView.draw) todayView.draw();
+    todayView.starting.delete(issue);
+    redrawToday();
   }
 }
 
-async function triggerTodayBuild(key, redraw) {
+// The Check buttons for a report the page has no copy of yet: the same rebuild, with the same step popup, as the
+// Coverage and Releases pages start (the PR check rebuilds quietly, as on every page).
+const TODAY_BUILDS = {
+  coverage: { path: "/api/coverage", title: "Checking release coverage" },
+  releases: { path: "/api/releases", title: "Reading the release notes",
+    text: "Reading every GitHub release of both repositories and asking Timeline where the tickets you are subscribed to are. Nothing is changed; closing this window does not stop it." },
+};
+
+async function triggerTodayBuild(key) {
   if (todayView.checking.has(key)) return;
   todayView.checking.add(key);
-  redraw();
+  redrawToday();
+  const build = TODAY_BUILDS[key];
+  const progress = build ? coverageProgress(build.title, build.text) : null;
   try {
-    if (key === "coverage") {
-      const r = await api("/api/coverage", { method: "POST", headers: { "X-Timeline-Desk": "1" } });
-      if (todayView.data) todayView.data.coverage = r;
-    } else if (key === "releases") {
-      const r = await api("/api/releases", { method: "POST", headers: { "X-Timeline-Desk": "1" } });
-      if (todayView.data) {
-        todayView.data.releases = r;
-        if (r.report && r.report.ticket_url) releasesView.ticketUrl = r.report.ticket_url;
-      }
-    } else if (key === "guard") {
+    if (!build) {
       await refreshGuard(false);
+      return;
     }
+    const poll = setInterval(async () => {
+      try {
+        progress.update((await api(build.path)).log);
+      } catch { /* the build request reports real errors */ }
+    }, 700);
+    let answer;
+    try {
+      answer = await api(build.path, { method: "POST", headers: { "X-Timeline-Desk": "1" } });
+    } finally {
+      clearInterval(poll);
+    }
+    if (todayView.data) todayView.data[key] = answer;
+    if (key === "releases" && answer.report && answer.report.ticket_url) releasesView.ticketUrl = answer.report.ticket_url;
+    const log = (await api(build.path).catch(() => ({}))).log;
+    if (answer.report && answer.report.timeline_error) progress.fail(log, timelineErrorSummary(answer.report.timeline_error).title);
+    else progress.done(log, answer.report);
   } catch (error) {
-    toast(error.message, true);
+    if (progress) progress.fail((await api(build.path).catch(() => ({}))).log, error.message);
+    else toast(error.message, true);
   } finally {
     todayView.checking.delete(key);
-    redraw();
+    redrawToday();
   }
 }
 
 function renderToday(root, onReload) {
-  const model = buildTodayModel(todayView.data);
+  const data = todayView.data;
+  // Every redraw (yours, or the PR check, a Jira move or the release dates arriving) builds the search box anew; it
+  // keeps the focus and the cursor of the one you are typing in.
+  const typing = document.activeElement;
+  const refocus = Boolean(typing && typing.classList.contains("tdd-search") && root.contains(typing));
+  const cursor = refocus ? typing.selectionStart : null;
+  const model = buildTodayModel(data);
   const q = todayView.query.trim().toLowerCase();
   const inDev = model.inDev.filter((r) => todayMatches(r, q));
   const readyToShip = model.readyToShip.filter((r) => todayMatches(r, q));
   const onQa = model.onQa.filter((r) => todayMatches(r, q));
   const upNext = model.upNext.filter((r) => todayMatches(r, q));
   const roadmap = model.roadmap
-    .map((g) => ({ ...g, items: g.items.filter((r) => todayMatches(r, q)) }))
-    .filter((g) => g.items.length || (!q && g.teamTotal > 0));
+    .map((g) => ({ ...g, tasks: g.tasks.filter((t) => (t.rec ? todayMatches(t.rec, q)
+      : !q || `${t.issue_number} ${t.title} ${t.stage_status}`.toLowerCase().includes(q))) }))
+    .filter((g) => g.tasks.length);
+  const roadmapLoading = Boolean(data && !data.roadmap);
+  const roadmapError = data && data.roadmap && data.roadmap.error;
+  const roadmapPages = (data && data.roadmap && data.roadmap.pages) || [];
 
   const missingPrCount = model.readyToShip.filter((r) => r.guardRow && r.guardRow.level === "missing").length;
   const blockedQaCount = model.onQa.filter((r) => r.status && r.status.release_state === "qa blocked").length;
-  const repliesCount = [...model.inDev, ...model.readyToShip, ...model.onQa]
-    .filter((r) => r.act && r.act.last_comment && r.act.last_comment.after_me).length;
+  const replied = { "tdd-sec-qa": model.onQa, "tdd-sec-dev": model.inDev, "tdd-sec-ship": model.readyToShip };
+  const repliesCount = Object.values(replied).flat().filter(todayHot).length;
+  const repliesAt = Object.keys(replied).find((id) => replied[id].some(todayHot)) || "tdd-sec-qa";
   const overdueNextCount = model.upNext.filter((r) => r.deadlineFlag === "overdue" || r.deadlineFlag === "due today").length;
   const checkedOutCount = model.inDev.filter((r) => r.checkouts.length).length;
+  // Today in the Daily Log (only when it answered for today): what is logged of the day's target, and earlier days
+  // with something to look at.
+  const daylog = data && data.daylog && data.daylog.day === data.daylog.today ? data.daylog : null;
+  const earlierDays = daylog ? (daylog.earlier || []).length : 0;
+  const dayTile = daylog && daylog.totals ? {
+    value: dlDur(daylog.totals.logged),
+    sub: `of ${dlDur(daylog.target)}` + (earlierDays ? ` · ${earlierDays} earlier ${earlierDays === 1 ? "day" : "days"}` : ` · ${dlDur(daylog.totals.actual)} actual work`),
+    title: `Today in the Daily Log: ${dlDur(daylog.totals.actual)} of actual work, ${dlDur(daylog.totals.logged)} in your Timeline timesheet of ${dlDur(daylog.target)}`
+      + (earlierDays ? `; ${earlierDays} earlier ${earlierDays === 1 ? "day has" : "days have"} something to look at` : "") + ".",
+    tone: earlierDays ? "warn" : "ok",
+  } : null;
 
   const today = new Date().toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" });
   const search = h("input", {
@@ -5281,19 +5254,16 @@ function renderToday(root, onReload) {
   });
   search.addEventListener("input", () => {
     todayView.query = search.value;
-    const pos = search.selectionStart;
     renderToday(root, onReload);
-    const next = root.querySelector(".tdd-search");
-    if (next) { next.focus(); if (pos !== null) next.setSelectionRange(pos, pos); }
   });
   search.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && search.value) { todayView.query = ""; renderToday(root, onReload); }
   });
 
-  const unbuilt = [
-    !(todayView.data && todayView.data.coverage && todayView.data.coverage.report) ? ["coverage", "Coverage"] : null,
-    !(todayView.data && todayView.data.releases && todayView.data.releases.report) ? ["releases", "Releases"] : null,
-    !cache.guard ? ["guard", "PR check"] : null,
+  const unbuilt = [  // [key, report, button, button while it runs]
+    !(data && data.coverage && data.coverage.report) ? ["coverage", "Coverage", "Check Coverage", "Checking coverage…"] : null,
+    !(data && data.releases && data.releases.report) ? ["releases", "Releases", "Check Releases", "Reading release notes…"] : null,
+    !cache.guard ? ["guard", "PR check", "Check PRs", "Checking PRs…"] : null,
   ].filter(Boolean);
 
   const header = h("div", { class: "tdd-head" },
@@ -5301,12 +5271,13 @@ function renderToday(root, onReload) {
       h("h2", {}, "Today"),
       h("span", { class: "tdd-date" }, today)),
     h("div", { class: "tdd-head-right" },
-      unbuilt.map(([key, label]) => {
+      unbuilt.map(([key, report, idle, running]) => {
         const busy = todayView.checking.has(key);
         return h("button", {
-          type: "button", class: "btn ghost small", disabled: busy,
-          onclick: () => triggerTodayBuild(key, () => renderToday(root, onReload)),
-        }, busy ? [spinner(), ` ${label}…`] : `Check ${label}`);
+          type: "button", class: "btn ghost small", disabled: busy, "aria-busy": busy ? "true" : null,
+          title: `The page has no ${report} report yet: build it now`,
+          onclick: () => triggerTodayBuild(key),
+        }, busy ? [spinner(), ` ${running}`] : idle);
       }),
       search,
       h("button", { type: "button", class: "btn ghost small", onclick: () => onReload(true) }, "Reload")));
@@ -5316,10 +5287,9 @@ function renderToday(root, onReload) {
     if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
   };
 
-  // Top KPI strip (5 crisp dashboard metric tiles)
-  const kpi = (value, label, sub, tone, targetId) => h("button", {
-    type: "button", class: `tdd-kpi ${tone || ""}`,
-    onclick: () => jumpTo(targetId),
+  const kpi = (value, label, sub, tone, go, title = null) => h("button", {
+    type: "button", class: `tdd-kpi ${tone || ""}`, title,
+    onclick: typeof go === "function" ? go : () => jumpTo(go),
   },
     h("span", { class: "tdd-kpi-val" }, value),
     h("span", { class: "tdd-kpi-meta" },
@@ -5330,11 +5300,17 @@ function renderToday(root, onReload) {
     kpi(model.inDev.length, "In Development", checkedOutCount ? `${checkedOutCount} checked out locally` : "active tasks", "accent", "tdd-sec-dev"),
     kpi(model.readyToShip.length, "Ship & Action", missingPrCount ? `${missingPrCount} missing PR` : (model.readyToShip.length ? "review or update" : "all clear"), model.readyToShip.length ? "bad" : "ok", "tdd-sec-ship"),
     kpi(model.onQa.length, "On QA", blockedQaCount ? `${blockedQaCount} blocked` : "watching", blockedQaCount ? "bad" : "neutral", "tdd-sec-qa"),
-    kpi(repliesCount, "Replies Waiting", repliesCount ? "commented after you" : "caught up", repliesCount ? "warn" : "ok", "tdd-sec-qa"),
-    kpi(model.upNext.length, "To Do & Next", overdueNextCount ? `${overdueNextCount} due / overdue` : "not started yet", overdueNextCount ? "warn" : "neutral", "tdd-sec-next"));
+    kpi(repliesCount, "Replies Waiting", repliesCount ? "commented after you" : "caught up", repliesCount ? "warn" : "ok", repliesAt),
+    kpi(model.upNext.length, "To Do & Next", overdueNextCount ? `${overdueNextCount} due / overdue` : "not started yet", overdueNextCount ? "warn" : "neutral", "tdd-sec-next"),
+    dayTile ? kpi(dayTile.value, "Logged Today", dayTile.sub, dayTile.tone, () => { location.hash = "#/daylog"; }, dayTile.title) : null);
 
-  // Sleek 2-card local workspace strip (duell-admin & duell-pos)
-  const checkoutCards = model.checkouts.filter((co) => !co.missing && !co.error).map((co) => {
+  // The local checkouts of duell-admin and duell-pos (a repo that isn't set up here is left out).
+  const checkoutCards = model.checkouts.filter((co) => !co.missing).map((co) => {
+    if (co.error) {
+      return h("div", { class: "tdd-co-card warn", title: co.error },
+        h("span", { class: "tdd-co-repo" }, co.repo),
+        h("span", { class: "tdd-co-state warn" }, h("i", { class: "tdd-dot", "aria-hidden": "true" }), "Couldn't read git"));
+    }
     const statusParts = [];
     if (co.dirty > 0) statusParts.push(`${co.dirty} uncommitted`);
     if (co.ahead > 0) statusParts.push(`${co.ahead} unpushed`);
@@ -5359,73 +5335,71 @@ function renderToday(root, onReload) {
     count && cols ? h("div", { class: `tdd-cols ${cls}` }, cols.map((c) => h("span", {}, c))) : null,
     count ? body : h("p", { class: "tdd-empty" }, emptyText));
 
+  const reload = () => onReload(false);
   const mainCol = h("div", { class: "tdd-col-main" },
-    panel("tdd-sec-dev", "dev", "Active Development", inDev.length,
-      ["Task & Context", "Timeline", "Jira", "Code & PRs"],
-      h("ul", { class: "tdd-rows" }, inDev.map((r) => renderDevRow(r, () => onReload(false)))),
-      q ? "No matching tickets in development." : "Nothing actively in development right now."),
-    panel("tdd-sec-ship", "ship", "Ready to Ship / Release Action", readyToShip.length,
-      ["Task & Context", "Timeline", "Jira", "Action"],
-      h("ul", { class: "tdd-rows" }, readyToShip.map((r) => renderShipRow(r, () => onReload(false)))),
-      q ? "No matching tickets need action." : "All shipping and release checks are clear."),
     panel("tdd-sec-qa", "qa", "On QA — Watch & Follow-Up", onQa.length,
       ["Task", "Latest Comment", "Timeline", "Jira"],
       h("ul", { class: "tdd-rows" }, onQa.map(renderQaRow)),
-      q ? "No matching tickets on QA." : "Nothing currently on QA."));
+      q ? "No matching tickets on QA." : "Nothing currently on QA."),
+    panel("tdd-sec-dev", "dev", "Active Development", inDev.length,
+      ["Task & Context", "Timeline", "Jira", "Code & PRs"],
+      h("ul", { class: "tdd-rows" }, inDev.map((r) => renderDevRow(r, reload))),
+      q ? "No matching tickets in development." : "Nothing actively in development right now."),
+    panel("tdd-sec-ship", "ship", "Ready to Ship / Release Action", readyToShip.length,
+      ["Task & Context", "Timeline", "Jira", "Action"],
+      h("ul", { class: "tdd-rows" }, readyToShip.map((r) => renderShipRow(r, reload))),
+      q ? "No matching tickets need action." : "All shipping and release checks are clear."));
 
-  const roadmapBody = h("div", { class: "tdd-roadmap" }, roadmap.flatMap((g, i) => {
-    const showWeek = i === 0 || roadmap[i - 1].week !== g.week;
-    return [
-      showWeek ? h("div", { class: "tdd-rm-week" }, g.week) : null,
-      h("div", { class: "tdd-rm-group" },
-        h("div", { class: `tdd-rm-date${g.days !== null && g.days < 0 ? " late" : g.days !== null && g.days <= 3 ? " soon" : ""}` },
-          h("strong", {}, planDate(g.date, { weekday: "short", day: "numeric", month: "short" })),
-          g.days !== null ? h("span", {}, planWhen(g.days)) : null),
-        g.items.length
-          ? h("ul", { class: "tdd-rm-list" }, g.items.map((r) => {
-            const [label, tone] = todayReadiness(r);
-            return h("li", { class: "tdd-rm-item" },
-              h("a", { class: "tdd-issue", href: `#/task/${r.issue}` }, `#${r.issue}`),
-              h("a", { class: "tdd-title", href: `#/task/${r.issue}` }, r.title),
-              h("span", { class: `tdd-rm-state ${tone || "neutral"}` }, label));
-          }))
-          : h("p", { class: "tdd-rm-empty" },
-            `No task assigned to you${g.teamTotal ? ` · ${g.teamTotal} team ${g.teamTotal === 1 ? "task" : "tasks"} scheduled` : ""}`),
-        g.items.length && g.teamTotal > g.items.length
-          ? h("p", { class: "tdd-rm-more" }, `+${g.teamTotal - g.items.length} other team ${g.teamTotal - g.items.length === 1 ? "task" : "tasks"}`)
-          : null),
-    ];
-  }));
+  const roadmapBody = h("div", { class: "tdd-roadmap" },
+    roadmapError ? h("p", { class: "tdd-rm-error", title: roadmapError }, "Timeline couldn't be read just now: this is the Roadmap it gave earlier.") : null,
+    roadmap.map((g) => {
+      const late = g.days !== null && g.days < 0;
+      const mine = g.tasks.filter((t) => t.rec).length;
+      return h("div", { class: "tdd-rm-group" },
+        h("div", { class: `tdd-rm-date${late ? " late" : g.days !== null && g.days <= 3 ? " soon" : ""}` },
+          h("strong", {}, g.date ? planDate(g.date, { weekday: "short", day: "numeric", month: "short" }) : g.release),
+          g.date ? h("span", {}, late ? `${planWhen(g.days)} · late` : planWhen(g.days)) : null,
+          h("span", { class: "tdd-rm-count" }, `${g.tasks.length} ${g.tasks.length === 1 ? "task" : "tasks"}${mine ? ` · ${mine} yours` : ""}`)),
+        h("ul", { class: "tdd-rm-list" }, g.tasks.map((t) => {
+          const [label, tone] = t.rec ? todayReadiness(t.rec) : [t.stage_status || "–", t.ready ? "ok" : "neutral"];
+          return h("li", { class: `tdd-rm-item${t.rec ? " mine" : ""}` },
+            h("a", { class: "tdd-issue", href: `#/task/${t.issue_number}` }, `#${t.issue_number}`),
+            h("a", { class: "tdd-title", href: `#/task/${t.issue_number}`, title: t.rec ? "One of your tickets" : t.title }, t.title),
+            openInTimeline(t.issue_number, t.url),
+            h("span", { class: `tdd-rm-state ${tone || "neutral"}` }, label));
+        })));
+    }));
 
   const upNextBody = h("ul", { class: "tdd-rows" }, upNext.map((r) => {
     const busy = todayView.starting.has(r.issue);
     const meta = [];
     if (r.status && r.status.stage_status) meta.push(r.status.stage_status);
-    meta.push(r.card ? r.card.status : r.planTask ? r.planTask.periodLabel : "");
+    meta.push(r.jira || (r.planTask && r.planTask.periodLabel));
     if (r.deadline) meta.push(`Due ${countdown(r.deadline) || niceDate(r.deadline, false)}`);
     if (r.plan && r.plan.date) meta.push(`Release ${planDate(r.plan.date)}`);
     const wfEl = todayWorkflowLink(r.wf);
     return h("li", { class: "tdd-next-row" },
       h("div", { class: "tdd-next-main" },
-        h("div", { class: "tdd-title-line" },
-          h("a", { class: "tdd-issue", href: `#/task/${r.issue}` }, `#${r.issue}`),
-          h("a", { class: "tdd-title", href: `#/task/${r.issue}` }, r.title),
-          r.support ? h("span", { class: "tdd-tag support" }, "S") : null),
+        todayTitleLine(r),
         h("div", { class: `tdd-next-meta${r.deadlineFlag === "overdue" ? " bad" : r.deadlineFlag ? " warn" : ""}` },
           meta.filter(Boolean).join(" · "),
           wfEl ? [" · ", wfEl] : null)),
       jiraColumns.length ? h("button", {
         type: "button", class: "btn ghost small tdd-start-btn", disabled: busy,
-        title: r.card ? "Move this Jira card to In Progress (and queue it for the Jira bot)" : "Add this task to your Jira board in In Progress",
-        onclick: () => startTodayTask(r, onReload),
-      }, busy ? [spinner(), "…"] : "→ In Progress") : null);
+        title: r.jira ? "Move this Jira card to In Progress (and queue it for the Jira bot)" : "Add this task to your Jira board in In Progress",
+        onclick: () => moveTodayCard(r, "In Progress"),
+      }, busy ? [spinner(), " Moving…"] : "→ In Progress") : null);
   }));
 
   const sideCol = h("aside", { class: "tdd-col-side", "aria-label": "Coming up" },
     panel("tdd-sec-rm", "rm", "Upcoming Releases", roadmap.length,
       null, roadmapBody,
-      q ? "No matching planned releases." : "No release dates scheduled this week or next week.",
-      "This week + next week"),
+      roadmapLoading ? "Reading Timeline's Roadmap…"
+        : roadmapError ? "Couldn't read Timeline's Roadmap. Reload to try again."
+        : q ? "No matching tasks on the Roadmap." : "Nothing is planned for a release on Timeline's Roadmap.",
+      roadmapPages.length === 1
+        ? h("a", { class: "tdd-rm-link", href: roadmapPages[0].url, target: "_blank", rel: "noopener noreferrer", title: "Open Timeline's Roadmap" }, "Timeline Roadmap ↗")
+        : "Timeline Roadmap"),
     panel("tdd-sec-next", "next", "To Do & Planned Next", upNext.length,
       null, upNextBody,
       q ? "No matching queued tasks." : "Nothing queued.",
@@ -5436,34 +5410,54 @@ function renderToday(root, onReload) {
     kpis,
     checkoutCards.length ? h("section", { class: "tdd-checkouts", "aria-label": "Local checkouts" }, checkoutCards) : null,
     h("div", { class: "tdd-grid" }, mainCol, sideCol));
+  if (refocus) {
+    search.focus();
+    if (cursor !== null) search.setSelectionRange(cursor, cursor);
+  }
+}
+
+// Something you are in the middle of on the page (or a hidden tab): a re-read waits, it would redraw under you.
+function todayBusy() {
+  const active = document.activeElement;
+  return document.hidden || Boolean(document.querySelector("dialog[open]")) || Boolean(jiraMenu) || Boolean(prBusy)
+    || todayView.starting.size > 0 || todayView.checking.size > 0
+    || Boolean(active && active.classList.contains("tdd-search") && active.value);
 }
 
 async function showToday(force) {
   const view = currentView();
+  clearTimeout(todayView.timer);
   const root = h("div", { class: "td-page" });
   todayView.root = root;
+  todayView.data = null;
   todayView.draw = () => {
-    if (todayView.root === root && root.isConnected) renderToday(root, load);
+    if (todayView.root === root && root.isConnected && todayView.data) renderToday(root, load);
   };
   put(view, root);
   put(root, loader("Loading your active development work…"));
 
+  // Reads everything the page shows. Only `forceRefresh` (Reload, the Refresh button) makes the server ask Timeline
+  // for the planner, the stage rows and the release dates; otherwise it answers from its own copies.
   const load = async (forceRefresh) => {
-    const [planner, jira, context, coverage, releases, workflows] = await Promise.all([
-      getPlanner(forceRefresh).catch(() => null),
+    const previous = todayView.data;
+    const roadmapRead = api(`/api/today/roadmap${forceRefresh ? "?refresh=1" : ""}`)
+      .catch((error) => ({ releases: [], pages: [], error: error.message }));
+    const [planner, jira, context, coverage, releases, workflows, daylog] = await Promise.all([
+      forceRefresh ? getPlanner(true).catch(() => null) : api("/api/planner").then((p) => (cache.planner = p)).catch(() => cache.planner),
       api("/api/jira/board").catch(() => null),
-      api(`/api/today/context${forceRefresh ? "?refresh=1" : ""}`).catch(() => null),
+      api("/api/today/context").catch(() => null),
       api("/api/coverage").catch(() => null),
       api("/api/releases").catch(() => null),
       api("/api/workflows").catch(() => null),
+      api("/api/daylog").catch(() => null),
       getGuard(),
     ]);
-    if (jira) useJiraBoard(jira);
+    useJiraBoard(jira);
     if (workflows && workflows.workflows) cache.workflows = new Map(workflows.workflows.map((w) => [String(w.issue), w]));
     if (releases && releases.report && releases.report.ticket_url) releasesView.ticketUrl = releases.report.ticket_url;
-    todayView.data = { planner, jira, context, coverage, releases, workflows };
 
-    // Gather all relevant issue IDs so hours, stage and Roadmap release date load cleanly.
+    // Stages, deadlines and Roadmap dates of every ticket that may show. The server usually answers from what it read
+    // in the last minutes and the page draws once; when it has to ask Timeline, the page draws first and fills them in.
     const ids = new Set();
     if (jira && jira.cards) for (const c of jira.cards) ids.add(String(c.issue_number));
     if (planner && planner.periods) {
@@ -5471,22 +5465,1114 @@ async function showToday(force) {
     }
     if (context && context.checkouts) for (const co of context.checkouts) if (co.issue_id) ids.add(String(co.issue_id));
     if (cache.guard && cache.guard.rows) for (const id of cache.guard.rows.keys()) ids.add(String(id));
-    if (ids.size) await loadStatuses([...ids]).catch(() => null);
+    const stages = ids.size ? loadStatuses([...ids], { again: true, fresh: forceRefresh }).catch(() => null) : Promise.resolve(null);
+    let stagesIn = false;
+    stages.then(() => { stagesIn = true; });
+    await Promise.race([stages, new Promise((resolve) => setTimeout(resolve, TODAY_STATUS_WAIT_MS))]);
 
     if (!view.isConnected) return;
+    const data = { planner, jira, context, coverage, releases, workflows, daylog,
+      roadmap: previous ? previous.roadmap : null };  // the last Roadmap stays until the new one arrives
+    todayView.data = data;
     renderToday(root, load);
+    const redrawIfCurrent = () => { if (todayView.data === data) redrawToday(); };
+    await Promise.all([
+      stagesIn ? null : stages.then(redrawIfCurrent),
+      roadmapRead.then((answer) => { data.roadmap = answer; redrawIfCurrent(); }),
+    ]);
   };
 
   await load(Boolean(force));
-  if (view.isConnected) trackGuard();
+  if (!view.isConnected) return;
+  trackGuard();
+  // While the page is open it re-reads itself: local data and the server's copies, so it costs Timeline little.
+  const tick = async () => {
+    if (!view.isConnected) return;
+    if (todayBusy()) {
+      todayView.timer = setTimeout(tick, 30 * 1000);
+      return;
+    }
+    try {
+      await load(false);
+    } catch { /* keep what is shown */ }
+    if (!view.isConnected) return;
+    trackGuard();
+    todayView.timer = setTimeout(tick, TODAY_REFRESH_MS);
+  };
+  todayView.timer = setTimeout(tick, TODAY_REFRESH_MS);
 }
 
-document.addEventListener("jira-status", () => {
-  if (todayView.root && todayView.root.isConnected && todayView.draw) todayView.draw();
-});
-document.addEventListener("pr-guard", () => {
-  if (todayView.root && todayView.root.isConnected && todayView.draw) todayView.draw();
-});
+document.addEventListener("jira-status", redrawToday);
+document.addEventListener("pr-guard", redrawToday);
+
+// ---- daily log (daily_log.py) ---------------------------------------------
+// A rough sketch of each day, in order: when the laptop was on, what was tracked, your Actual work (yours to edit)
+// and what Timeline has, plus the 8-hour plan you hand out yourself. The server builds all of it; every change
+// answers with the day's whole page and the page redraws from that.
+const DL_SOURCES = { claude: "Claude", git: "Git", timeline: "Timeline", workflow: "Workflow", jira: "Jira", pr: "Pull request", manual: "Added by you" };
+const DL_REFRESH_MS = 5 * 60 * 1000;
+const DL_SNAP = 5;
+const dayLog = { view: null, sel: null, timer: null, full: false };
+
+const dlClock = (m) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(Math.round(m) % 60).padStart(2, "0")}`;
+const dlMinutes = (s) => { const [a, b] = String(s).split(":").map(Number); return a * 60 + b; };
+function dlDur(n) {
+  n = Math.round(n);
+  if (n <= 0) return "0m";
+  const hours = Math.floor(n / 60), rest = n % 60;
+  return hours ? (rest ? `${hours}h ${String(rest).padStart(2, "0")}m` : `${hours}h`) : `${rest}m`;
+}
+// "2h 05m", "2h", "125", "2:05", "1.5h" as minutes; null when it isn't a time.
+function dlParseDur(text) {
+  const s = String(text || "").trim().toLowerCase().replace(/\s+/g, " ");
+  let m;
+  if ((m = s.match(/^(\d+)\s*h(?:\s*(\d+)\s*m?)?$/))) return Number(m[1]) * 60 + Number(m[2] || 0);
+  if ((m = s.match(/^(\d+):(\d{2})$/))) return Number(m[1]) * 60 + Number(m[2]);
+  if ((m = s.match(/^(\d+(?:\.\d+)?)\s*h$/))) return Math.round(Number(m[1]) * 60);
+  if ((m = s.match(/^(\d+)\s*m?$/))) return Number(m[1]);
+  return null;
+}
+const dlIsTicket = (k) => /^\d+$/.test(String(k || ""));
+const dlKinds = () => (dayLog.view && dayLog.view.kinds) || [];
+function dlLabel(k) {
+  if (dlIsTicket(k)) return `#${k}`;
+  if (k === "none") return "Not work";
+  if (String(k).startsWith("none:")) return k.length > 5 ? `No ticket · ${k.slice(5)}` : "No ticket";
+  const kind = dlKinds().find(([v]) => v === k);
+  return kind ? kind[1] : String(k);
+}
+// Colours: the day's tickets get the palette in the order they first show up, so the tickets of one day never share
+// a colour; activities have their own, work without a ticket is grey and striped.
+const DL_PALETTE = ["#7c5cff", "#ef4f8b", "#10b3c6", "#f59e0b", "#22b35e", "#4f7cff", "#f2711c", "#0fae8b", "#c84fe0", "#3b9be8", "#e5484d", "#7cb518"];
+const DL_KIND_COLORS = { meeting: "#e0a800", support: "#ef6c4d", tickets: "#8590a6", release: "#9b7bf0", review: "#0aa8c2", knowledge: "#f08c3a",
+  learning: "#e46aa8", monitoring: "#2fa8e0", messages: "#7c83f2", other: "#94a3b8" };
+const DL_ICONS = {
+  laptop: "M4 5h16v11H4zM2 19h20",
+  tracked: "M22 12h-4l-3 9L9 3l-3 9H2",
+  actual: "M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z",
+  plan: "M8 2v4M16 2v4M3 10h18M5 4h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z",
+  timeline: "M9 11l3 3L22 4M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11",
+  cup: "M17 8h1a4 4 0 0 1 0 8h-1M3 8h14v9a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4zM7 2v2M11 2v2",
+  grip: "M9 5h.01M9 12h.01M9 19h.01M15 5h.01M15 12h.01M15 19h.01",
+};
+const dlPaint = new Map();
+function dlAssignColors(v) {
+  dlPaint.clear();
+  const seen = new Map();
+  const add = (k, at) => { if (dlIsTicket(k) && (!seen.has(String(k)) || seen.get(String(k)) > at)) seen.set(String(k), at); };
+  for (const p of v.pieces) add(p.ticket, p.start);
+  for (const s of v.plan.slots) add(s.ticket, s.start + 0.1);
+  for (const s of v.slots) add(s.issue_number, dlMinutes(s.start) + 0.2);
+  for (const b of v.tracked) add(b.ticket, b.start + 0.3);
+  for (const r of [...v.plan.rows, ...v.plan.short]) add(r.ticket, 5000);
+  [...seen.entries()].sort((a, b) => a[1] - b[1]).forEach(([k], i) => dlPaint.set(k, DL_PALETTE[i % DL_PALETTE.length]));
+}
+function dlColor(k) {
+  if (!k || k === "none" || String(k).startsWith("none:")) return "#8a8f98";
+  if (k === "break") return "#9aa0a6";
+  if (dlIsTicket(k)) return dlPaint.get(String(k)) || DL_PALETTE[Number(k) % DL_PALETTE.length];
+  return DL_KIND_COLORS[k] || "#94a3b8";
+}
+const dlKindClass = (k) => (!k || String(k).startsWith("none:") ? " none" : k === "break" ? " brk" : dlIsTicket(k) ? "" : " kind");
+function dlDayLabel(iso, long) {
+  const d = new Date(`${iso}T12:00:00`);
+  return d.toLocaleDateString("en-GB", long ? { weekday: "short", day: "numeric", month: "short", year: "numeric" } : { weekday: "short", day: "numeric", month: "short" });
+}
+function dlAddDays(iso, n) {
+  const d = new Date(`${iso}T12:00:00`);
+  d.setDate(d.getDate() + n);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+const dlTitle = (v, k) => (dlIsTicket(k) ? v.titles[k] || "" : "");
+function dlChip(k) {
+  const none = String(k).startsWith("none:");
+  return h("span", { class: "dl-tk", title: dlIsTicket(k) ? dayLog.view.titles[k] || null : none ? dlLabel(k) : null },
+    h("i", { style: `background:${dlColor(k)}` }), none ? "No ticket" : dlLabel(k));
+}
+// What a value field holds for a ticket or an activity (a ticket as #6402, an activity by its label).
+const dlValueText = (k) => (dlIsTicket(k) ? `#${k}` : String(k || "").startsWith("none:") || k === "none" ? "" : dlLabel(k));
+
+async function showDayLog(arg) {
+  const view = currentView();
+  clearTimeout(dayLog.timer);
+  const day = /^\d{4}-\d{2}-\d{2}$/.test(arg || "") ? arg : "";
+  const data = await api(`/api/daylog${day ? `?day=${day}` : ""}`);
+  if (!view.isConnected) return;
+  if (!dayLog.view || dayLog.view.day !== data.day) { dayLog.sel = null; dayLog.full = false; }
+  dayLog.view = data;
+  drawDayLog(view);
+  // Today keeps moving: read it again every few minutes while the page is open, never while you edit something.
+  const busy = () => dayLog.sel || document.querySelector("dialog[open]") || document.activeElement?.closest?.(".dl-page input, .dl-page textarea, .dl-page select");
+  const tick = async () => {
+    if (!view.isConnected) return;
+    if (dayLog.view.day === dayLog.view.today && !busy()) {
+      try {
+        const fresh = await api(`/api/daylog?day=${dayLog.view.day}`);
+        if (view.isConnected && !busy()) { dayLog.view = fresh; drawDayLog(view); }
+      } catch { /* keep what is shown */ }
+    }
+    if (view.isConnected) dayLog.timer = setTimeout(tick, DL_REFRESH_MS);
+  };
+  dayLog.timer = setTimeout(tick, DL_REFRESH_MS);
+}
+
+async function dlChange(action, body) {
+  const view = currentView();
+  try {
+    const data = await postJson(`/api/daylog/${action}`, { day: dayLog.view.day, ...body });
+    if (!view.isConnected) return true;
+    dayLog.view = data;
+    drawDayLog(view);
+    return true;
+  } catch (error) {
+    toast(error.message, true);
+    return false;
+  }
+}
+const dlBatch = (changes) => (changes.length === 1 ? dlChange(changes[0].action, changes[0]) : dlChange("batch", { changes }));
+
+async function dlSync(button) {
+  const view = currentView();
+  button.disabled = true;
+  button.textContent = "Syncing…";
+  try {
+    const data = await postJson("/api/daylog/sync", { day: dayLog.view.day });
+    if (!view.isConnected) return;
+    dayLog.view = data;
+    const problems = Object.entries(data.sync || {}).filter(([, r]) => r && r.error).map(([k, r]) => `${k}: ${r.error}`);
+    toast(problems.length ? `Synced, with problems: ${problems.join("; ")}` : "Synced.", problems.length > 0);
+  } catch (error) {
+    toast(error.message, true);
+  }
+  if (view.isConnected) drawDayLog(view);
+}
+
+const DL_STATUS = {
+  today: { i: "•", c: "var(--accent)", text: "today" },
+  off: { i: "–", c: "var(--skipped)", text: "day off" },
+  nothing: { i: "–", c: "var(--skipped)", text: "nothing recorded" },
+  no_timesheet: { i: "✗", c: "var(--blocked)", text: "no timesheet" },
+  draft: { i: "!", c: "var(--progress)", text: "timesheet draft" },
+  missed: { i: "!", c: "var(--blocked)", text: "a ticket missing" },
+  short: { i: "!", c: "var(--progress)", text: "less than the target" },
+  ok: { i: "✓", c: "var(--done)", text: "all logged" },
+};
+
+function drawDayLog(view) {
+  const v = dayLog.view;
+  const y = window.scrollY;
+  dlAssignColors(v);
+  put(view, h("div", { class: "dl-page" },
+    dlToolbar(v),
+    h("section", { class: "dl-panel dl-daypanel", "aria-labelledby": "dl-h-day" }, dlDayHead(v), dlStrip(v), dlPanel(v)),
+    h("div", { class: "dl-cols" }, dlPlan(v), dlChecks(v)),
+    dlFold("events", "Every event this day", dlEventsNote(v), () => dlEvents(v)),
+    dlFold("rules", "Your rules", v.rules.length ? `${v.rules.length} rule${v.rules.length === 1 ? "" : "s"}` : "none yet", () => dlRules(v)),
+    dlFold("corr", "Your corrections", v.corrections.length ? `${v.corrections.length} on this day` : "none on this day", () => dlCorrections(v)),
+    dlFold("note", "Day note", v.review.note ? "written" : "empty", () => dlNote(v)),
+    dlWeeks(v),
+    dlDatalists(v)));
+  window.scrollTo({ top: y });
+}
+
+// A folded section; whether it is open is remembered per section.
+function dlFold(key, title, note, body) {
+  const open = Boolean(loadPref(`daylog.open.${key}`, false));
+  const details = h("details", { class: "dl-panel dl-fold", open },
+    h("summary", { class: "dl-head" }, h("h3", {}, title), h("span", { class: "note" }, note)));
+  if (open) details.append(body());
+  details.addEventListener("toggle", () => {
+    savePref(`daylog.open.${key}`, details.open);
+    if (details.open && details.children.length === 1) details.append(body());
+  });
+  return details;
+}
+
+function dlDatalists(v) {
+  const known = [...new Set([...Object.keys(v.titles), ...v.pieces.map((p) => p.ticket).filter(dlIsTicket)])];
+  const label = (k) => (v.titles[k] ? `#${k} ${v.titles[k]}` : `#${k}`);
+  return [h("datalist", { id: "dl-tickets" }, known.map((k) => h("option", { value: k }, label(k)))),
+    h("datalist", { id: "dl-values" }, known.map((k) => h("option", { value: `#${k}` }, label(k))),
+      v.kinds.filter(([k]) => k !== "ticket").map(([, text]) => h("option", { value: text })))];
+}
+
+function dlToolbar(v) {
+  const go = (d) => { location.hash = `#/daylog/${d}`; };
+  const pick = h("input", { type: "date", class: "dl-pick", value: v.day, max: v.today, "aria-label": "Pick a day",
+    onchange: (e) => { if (e.target.value) go(e.target.value); } });
+  const sync = h("button", { type: "button", class: "btn ghost", title: "Read Claude's session logs, the laptop's times, your timesheets, pull requests and Timeline events again", onclick: () => dlSync(sync) }, "Sync now");
+  return h("div", { class: "dl-toolbar" },
+    h("div", { class: "dl-daynav" },
+      h("button", { type: "button", class: "btn ghost dl-icon", "aria-label": "Previous day", title: "Previous day", onclick: () => go(dlAddDays(v.day, -1)) }, svgIcon("M15 18l-6-6 6-6")),
+      h("strong", {}, dlDayLabel(v.day)),
+      h("button", { type: "button", class: "btn ghost dl-icon", "aria-label": "Next day", title: "Next day", disabled: v.day >= v.today, onclick: () => go(dlAddDays(v.day, 1)) }, svgIcon("M9 6l6 6-6 6")),
+      v.day !== v.today ? h("button", { type: "button", class: "btn ghost small", onclick: () => go(v.today) }, "Today") : null,
+      pick),
+    dlHealth(v),
+    h("span", { class: "dl-spacer" }),
+    sync,
+    h("button", { type: "button", class: "btn", title: "Add a ticket or an activity by hand, once or every workday", onclick: () => dlEditor({ isNew: true, start: 600, end: 660 }) }, "+ Add"));
+}
+
+// One chip per source: green when read in the last three hours, amber when older, red on an error (its text on hover).
+function dlHealth(v) {
+  const s = v.sources, syncs = s.syncs || {};
+  const chip = (label, key) => {
+    const r = syncs[key] || {};
+    const age = r.synced_at ? (Date.now() - new Date(r.synced_at).getTime()) / 60000 : Infinity;
+    const state = r.error ? "bad" : age > 180 ? "warn" : "ok";
+    const when = !r.synced_at ? "never" : r.synced_at.slice(0, 10) === v.today ? r.synced_at.slice(11, 16) : dlDayLabel(r.synced_at.slice(0, 10));
+    return h("span", { class: `dl-hc ${state}`, title: r.error ? `${label}: ${r.error}` : `${label}: ${r.detail || "not synced yet"}` }, h("i"), label, h("b", {}, when));
+  };
+  return h("div", { class: "dl-health", "aria-label": "Data sources" },
+    chip("Laptop", "laptop"), chip("Claude", "claude"), chip("Timesheet", "timesheets"),
+    s.me ? chip("Timeline", "timeline") : h("span", { class: "dl-hc bad", title: 'Set "me" in timeline-desk.json to read your Timeline events.' }, h("i"), "Timeline", h("b", {}, "off")),
+    chip("PRs", "prs"),
+    h("span", { class: `dl-hc ${Object.keys(s.errors || {}).length ? "bad" : "ok"}`, title: Object.entries(s.errors || {}).map(([k, e]) => `${k}: ${e}`).join("\n") || `Read live: ${(s.git_repos || []).join(", ")}` },
+      h("i"), "Git", h("b", {}, "live")));
+}
+
+// ---- the day: header, the lanes, the editor for what you picked ----
+const DL_TARGETS = [480, 450, 420, 360, 240];
+
+function dlDayHead(v) {
+  const f = v.frame;
+  const st = DL_STATUS[v.status] || DL_STATUS.ok;
+  const chip = (icon, ...kids) => h("span", { class: "dl-metachip" }, icon ? svgIcon(icon, 13) : null, ...kids);
+  const meta = f.source === "laptop"
+    ? [chip(DL_ICONS.laptop, h("b", {}, `${dlClock(f.start)}–${dlClock(f.end)}`), ` on ${dlDur(v.totals.laptop)}`),
+      f.away.length ? chip(null, `away ${dlDur(f.away.reduce((n, [a, b]) => n + b - a, 0))}`) : null,
+      f.extra.length ? chip(null, `also on ${f.extra.map(([a, b]) => `${dlClock(a)}–${dlClock(Math.min(b, 1439))}`).join(", ")}`) : null]
+    : [chip(DL_ICONS.laptop, f.source === "activity" ? `no laptop times · your work ${dlClock(f.start)}–${dlClock(f.end)}` : `no laptop times · hours ${dlClock(f.start)}–${dlClock(f.end)}`)];
+  const target = h("select", { class: "dl-target", "aria-label": "This day's target", title: "How much this day should have in Timeline",
+    onchange: (e) => {
+      const val = e.target.value;
+      if (val === "off") dlChange("day", { off: true });
+      else dlChange("day", { off: false, target: Number(val) === v.default_target ? null : Number(val) });
+    } },
+  [...new Set([v.default_target, ...DL_TARGETS, ...(v.off ? [] : [v.target])])].sort((a, b) => b - a)
+    .map((m) => h("option", { value: m, selected: !v.off && v.target === m }, `${dlDur(m)} day`)),
+  h("option", { value: "off", selected: v.off }, v.off && !v.off_by_you ? "Day off (nothing recorded)" : "Day off"));
+  return h("div", { class: "dl-dayhead" },
+    h("div", { class: "dl-titleblock" },
+      h("div", { class: "dl-title" }, h("h2", { id: "dl-h-day" }, dlDayLabel(v.day, true)),
+        h("span", { class: "dl-status", style: `--c:${st.c}` }, h("i"), st.text)),
+      h("div", { class: "dl-meta" }, meta)),
+    h("div", { class: "dl-headtools" }, target,
+      h("a", { class: "btn ghost small", href: v.timesheet_url, target: "_blank", rel: "noopener noreferrer" }, "Timeline timesheet ↗")),
+    dlSummary(v));
+}
+
+// The numbers of the day and the target as one bar: planned time per ticket, then what is left to hand out.
+function dlSummary(v) {
+  const p = v.plan;
+  const stat = (label, value, tone, sub) => h("div", { class: `dl-stat2${tone ? ` ${tone}` : ""}` }, h("span", {}, label), h("b", {}, value), sub ? h("small", {}, sub) : null);
+  const per = new Map();
+  for (const s of p.slots) if (s.kind === "slot") per.set(s.ticket, (per.get(s.ticket) || 0) + s.minutes);
+  const scale = Math.max(v.target || 0, p.total, 1);
+  const meter = h("div", { class: "dl-meter", role: "img", "aria-label": `${dlDur(p.total)} planned of ${dlDur(v.target)}` },
+    [...per.entries()].map(([t, m]) => h("i", { style: `width:${(m / scale) * 100}%;--c:${dlColor(t)}`, title: `#${t} ${dlTitle(v, t)} · ${dlDur(m)}` })),
+    p.total > v.target && v.target ? h("em", { style: `left:${(v.target / scale) * 100}%` }) : null);
+  const leftTone = v.off ? "" : p.left > 0 ? "warn" : p.left < 0 ? "bad" : "ok";
+  return h("div", { class: "dl-summary" },
+    stat("Actual work", dlDur(v.totals.actual), "", v.totals.extra ? `${dlDur(v.totals.extra)} without a ticket or overlapping` : null),
+    stat("Planned", dlDur(p.total), "", v.target ? `of ${dlDur(v.target)}` : "day off"),
+    stat("In Timeline", dlDur(v.totals.logged), v.totals.logged >= v.target && v.target ? "ok" : "", v.slots.length ? `${v.slots.length} slot${v.slots.length === 1 ? "" : "s"}` : "nothing logged"),
+    stat(p.left >= 0 ? "Left to hand out" : "Over the target", dlDur(Math.abs(p.left)), leftTone, p.left > 0 ? "drop a ticket on the free block" : p.left === 0 && v.target ? "all handed out" : null),
+    h("div", { class: "dl-meterbox" }, h("span", {}, `${dlDur(p.total)} of ${dlDur(v.target)}`), meter));
+}
+
+// Spread pieces that overlap over rows (greedy), so overlapping work is visible side by side.
+function dlRows(items) {
+  const ends = [];
+  return items.slice().sort((a, b) => a.start - b.start || b.end - a.end).map((it) => {
+    let row = ends.findIndex((e) => e <= it.start);
+    if (row < 0) { row = ends.length; ends.push(0); }
+    ends[row] = it.end;
+    return { ...it, row };
+  });
+}
+
+function dlRange(v) {
+  const f = v.frame;
+  const free = dlFree(v);
+  const inner = [[f.start, f.end], ...v.plan.slots.map((s) => [s.start, s.end]), ...v.slots.map((s) => [dlMinutes(s.start), dlMinutes(s.end)])];
+  if (free) inner.push([free.start, free.end]);
+  if (dayLog.full) inner.push(...v.pieces.map((p) => [p.start, p.end]), ...v.tracked.map((b) => [b.start, b.end]));
+  let from = Math.floor(Math.min(...inner.map((x) => x[0])) / 60) * 60;
+  let to = Math.ceil(Math.max(...inner.map((x) => x[1])) / 60) * 60;
+  if (to - from < 10 * 60) to = Math.min(24 * 60, from + 10 * 60);
+  if (to - from < 10 * 60) from = Math.max(0, to - 10 * 60);
+  return { from, to };
+}
+
+// The time still to hand out, as a block right after the plan.
+function dlFree(v) {
+  if (v.off || v.plan.left <= 0) return null;
+  const start = v.plan.slots.length ? v.plan.end + v.plan.break : v.plan.start;
+  return { start, end: Math.min(24 * 60, start + v.plan.left) };
+}
+
+function dlStrip(v) {
+  const { from, to } = dlRange(v);
+  const span = to - from;
+  const pct = (m) => ((Math.min(Math.max(m, from), to) - from) / span) * 100;
+  const pos = (a, b) => `left:${pct(a)}%;width:${Math.max(pct(b) - pct(a), 0.25)}%`;
+  const width = Math.max(600, (document.querySelector("main")?.clientWidth || window.innerWidth) - 260);
+  const fits = (a, b, px) => ((b - a) / span) * width >= px;
+  const inner = (k, a, b) => [fits(a, b, 30) ? h("b", {}, String(k).startsWith("none:") ? "no ticket" : dlLabel(k)) : null,
+    fits(a, b, 84) ? h("small", {}, dlDur(b - a)) : null];
+  const f = v.frame;
+  const sel = dayLog.sel;
+
+  const axis = [];
+  for (let m = Math.ceil(from / 60) * 60; m <= to; m += 60) axis.push(h("span", { class: "dl-tick", style: `left:${pct(m)}%` }, `${String(Math.floor(m / 60) % 24).padStart(2, "0")}:00`));
+  if (v.now) axis.push(h("span", { class: "dl-nowpill", style: `left:${pct(dlMinutes(v.now))}%` }, v.now));
+  const bg = [];
+  for (let m = Math.floor(from / 60) * 60; m < to; m += 60) {
+    if ((m / 60) % 2 === 0) bg.push(h("i", { class: "dl-band", style: pos(m, m + 60) }));
+    if (m > from) bg.push(h("i", { class: "dl-hour", style: `left:${pct(m)}%` }));
+    if (m + 30 < to) bg.push(h("i", { class: "dl-half", style: `left:${pct(m + 30)}%` }));
+  }
+  bg.push(h("i", { class: "dl-dayband", style: pos(f.start, f.end) }));
+  if (v.now) bg.push(h("i", { class: "dl-now", style: `left:${pct(dlMinutes(v.now))}%` }));
+
+  const lane = (key, name, sub, body) => h("div", { class: `dl-lane l-${key}` },
+    h("div", { class: "dl-lane-name" }, h("span", { class: "dl-lane-ic" }, svgIcon(DL_ICONS[key], 15)), h("span", {}, h("b", {}, name), sub ? h("small", {}, sub) : null)),
+    body);
+
+  // Laptop: when it was on, the day's own stretch with its times at both ends.
+  const laptop = h("div", { class: "dl-lane-body dl-laptopbody" },
+    f.source === "laptop"
+      ? f.on.map(([a, b]) => {
+        const extra = f.extra.some(([x, y]) => a >= x && b <= y);
+        return h("i", { class: `dl-power${extra ? " extra" : ""}`, style: pos(a, b), title: `${extra ? "Also on" : "On"} ${dlClock(a)}–${dlClock(b)}` });
+      })
+      : h("i", { class: "dl-power guess", style: pos(f.start, f.end), title: "No laptop times for this day" }),
+    f.start >= from ? h("span", { class: "dl-ptime start", style: `left:${pct(f.start)}%` }, dlClock(f.start)) : null,
+    f.end <= to ? h("span", { class: "dl-ptime end", style: `left:${pct(f.end)}%` }, v.now && f.end >= dlMinutes(v.now) - 1 ? "now" : dlClock(f.end)) : null);
+
+  const tracked = dlRows(v.tracked);
+  const trackedBody = h("div", { class: "dl-lane-body", style: `height:${Math.max(1, ...tracked.map((b) => b.row + 1)) * 11 + 4}px` },
+    tracked.map((b) => h("i", { class: `dl-tr${b.est ? " est" : ""}${dlKindClass(b.ticket)}`, style: `${pos(b.start, b.end)};top:${b.row * 11 + 2}px;--c:${dlColor(b.ticket)}`,
+      title: `Tracked ${dlClock(b.start)}–${dlClock(b.end)} ${dlLabel(b.ticket)}${dlTitle(v, b.ticket) ? ` ${dlTitle(v, b.ticket)}` : ""} · ${b.sources.map((s) => DL_SOURCES[s] || s).join(", ")}${b.est ? " (estimated)" : ""}` })));
+
+  const pieces = dlRows(v.pieces);
+  const rows = Math.max(1, ...pieces.map((p) => p.row + 1));
+  const actual = h("div", { class: "dl-lane-body dl-actual", style: `height:${rows * 40 - 4}px` },
+    pieces.map((p) => {
+      const picked = sel && sel.type === "piece" && sel.key === p.key && sel.start === p.start;
+      const el = h("button", { type: "button", class: `dl-blk dl-piece${dlKindClass(p.ticket)}${picked ? " sel" : ""}${p.kind !== "auto" ? " mine" : ""}`,
+        style: `${pos(p.start, p.end)};top:${p.row * 40}px;--c:${dlColor(p.ticket)}`,
+        title: `${dlClock(p.start)}–${dlClock(p.end)} ${dlLabel(p.ticket)}${dlTitle(v, p.ticket) ? ` ${dlTitle(v, p.ticket)}` : ""}${p.kind !== "auto" ? " · your entry" : ""}\nClick to change it`,
+        onclick: (e) => { e.stopPropagation(); dayLog.sel = picked ? null : { type: "piece", key: p.key, start: p.start }; drawDayLog(currentView()); } },
+      inner(p.ticket, p.start, p.end));
+      if (picked) el.append(dlHandle(v, p, "start", from, to, String(p.ticket).startsWith("none:")), dlHandle(v, p, "end", from, to, String(p.ticket).startsWith("none:")));
+      return el;
+    }),
+    sel && sel.type === "range" ? h("div", { class: "dl-ghost", style: pos(sel.start, sel.end) }, `${dlClock(sel.start)}–${dlClock(sel.end)}`) : null);
+  dlDragCreate(actual, from, to, pct, "range");
+  const marks = v.overlaps.length ? h("div", { class: "dl-ovs" }, v.overlaps.map((o) => h("button", { type: "button",
+    class: `dl-ovm${o.kept ? " kept" : ""}${sel && sel.type === "overlap" && sel.id === o.id ? " sel" : ""}`, style: pos(o.start, o.end),
+    title: `${dlClock(o.start)}–${dlClock(o.end)} ${o.tickets.map(dlLabel).join(" and ")} at once${o.kept ? " (you keep both)" : ": click to decide"}`,
+    onclick: (e) => { e.stopPropagation(); dayLog.sel = { type: "overlap", id: o.id }; drawDayLog(currentView()); } }))) : null;
+
+  const logged = h("div", { class: "dl-lane-body dl-loggedbody" }, v.slots.map((s) => {
+    const a = dlMinutes(s.start), b = dlMinutes(s.end), k = s.issue_number || "none:";
+    return h("div", { class: `dl-blk dl-tslot${dlKindClass(k)}`, style: `${pos(a, b)};--c:${dlColor(k)}`,
+      title: `Timeline ${s.start}–${s.end} ${s.issue_number ? `#${s.issue_number} ${s.title || ""}` : "no task"}${s.type ? ` · ${s.type}` : ""}` }, inner(k, a, b));
+  }), v.slots.length ? null : h("span", { class: "dl-empty" }, v.day === v.today ? "nothing logged yet" : "nothing logged"));
+
+  const outside = v.pieces.filter((p) => p.end <= from || p.start >= to);
+  return h("div", { class: "dl-strip" },
+    h("div", { class: "dl-axis" }, h("span"), h("div", { class: "dl-axis-body" }, axis)),
+    h("div", { class: "dl-lanes" },
+      h("div", { class: "dl-bg", "aria-hidden": "true" }, bg),
+      lane("laptop", "Laptop", f.source === "laptop" ? "on" : "no times", laptop),
+      lane("tracked", "Tracked", "automatic", trackedBody),
+      lane("actual", "Actual work", "yours · click, drag", h("div", { class: "dl-lane-stack" }, actual, marks)),
+      lane("plan", "Plan", v.plan.manual ? "laid out by you" : "drag to arrange", dlPlanLane(v, from, to, pct, pos, fits, inner)),
+      lane("timeline", "Timeline", v.slots.length ? dlDur(v.totals.logged) : "", logged)),
+    outside.length || dayLog.full ? h("p", { class: "dl-outside note" },
+      dayLog.full ? "Showing the whole day. " : `${outside.length} piece${outside.length === 1 ? "" : "s"} of work outside this day's hours (${outside.map((p) => `${dlClock(p.start)} ${dlLabel(p.ticket)}`).join(", ")}). `,
+      h("button", { type: "button", class: "btn link", onclick: () => { dayLog.full = !dayLog.full; drawDayLog(currentView()); } }, dayLog.full ? "Show the work day" : "Show the whole day")) : null);
+}
+
+// Drag on an empty spot of a lane to mark a stretch of time (5-minute steps); the editor then opens for it.
+function dlDragCreate(body, from, to, pct, type, skip = ".dl-blk, .dl-handle, .dl-free") {
+  body.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || e.target.closest(skip)) return;
+    const rect = body.getBoundingClientRect();
+    const at = (x) => Math.max(from, Math.min(to, Math.round((from + ((x - rect.left) / rect.width) * (to - from)) / DL_SNAP) * DL_SNAP));
+    const a = at(e.clientX);
+    let b = a;
+    const ghost = h("div", { class: "dl-ghost" });
+    body.append(ghost);
+    body.setPointerCapture(e.pointerId);
+    const move = (ev) => {
+      b = at(ev.clientX);
+      const lo = Math.min(a, b), hi = Math.max(a, b);
+      ghost.style.cssText = `left:${pct(lo)}%;width:${pct(hi) - pct(lo)}%`;
+      ghost.textContent = hi > lo ? `${dlClock(lo)}–${dlClock(hi)} · ${dlDur(hi - lo)}` : "";
+    };
+    const up = () => {
+      body.removeEventListener("pointermove", move);
+      body.removeEventListener("pointerup", up);
+      const lo = Math.min(a, b), hi = Math.max(a, b);
+      dayLog.sel = hi - lo >= DL_SNAP ? { type, start: lo, end: hi } : null;
+      drawDayLog(currentView());
+    };
+    body.addEventListener("pointermove", move);
+    body.addEventListener("pointerup", up);
+  });
+}
+
+// The edges of the piece you picked: drag outwards and it took longer, inwards and that part was not work.
+function dlHandle(v, p, edge, from, to, shrinkOnly) {
+  const handle = h("span", { class: `dl-handle ${edge}`, title: shrinkOnly ? "Drag inwards: that part was not work" : "Drag to change when it started or ended", "aria-hidden": "true" });
+  handle.addEventListener("click", (e) => e.stopPropagation());
+  handle.addEventListener("pointerdown", (e) => {
+    e.stopPropagation();
+    e.preventDefault();
+    const piece = handle.parentElement;
+    const body = piece.parentElement;
+    const rect = body.getBoundingClientRect();
+    const at = (x) => Math.round((from + ((x - rect.left) / rect.width) * (to - from)) / DL_SNAP) * DL_SNAP;
+    const pct = (m) => ((m - from) / (to - from)) * 100;
+    let a = p.start, b = p.end;
+    const tip = h("span", { class: "dl-tip" });
+    piece.append(tip);
+    handle.setPointerCapture(e.pointerId);
+    const move = (ev) => {
+      const m = Math.max(from, Math.min(to, at(ev.clientX)));
+      if (edge === "start") a = Math.min(m, p.end - DL_SNAP); else b = Math.max(m, p.start + DL_SNAP);
+      if (shrinkOnly) { a = Math.max(a, p.start); b = Math.min(b, p.end); }
+      piece.style.left = `${pct(a)}%`;
+      piece.style.width = `${pct(b) - pct(a)}%`;
+      tip.textContent = `${dlClock(a)}–${dlClock(b)} · ${dlDur(b - a)}`;
+    };
+    const up = () => {
+      handle.removeEventListener("pointermove", move);
+      handle.removeEventListener("pointerup", up);
+      const changes = [];
+      if (a < p.start) changes.push({ action: "final", start: dlClock(a), end: dlClock(p.start), value: p.ticket });
+      if (a > p.start) changes.push({ action: "final", start: dlClock(p.start), end: dlClock(a), value: "none" });
+      if (b > p.end) changes.push({ action: "final", start: dlClock(p.end), end: dlClock(b), value: p.ticket });
+      if (b < p.end) changes.push({ action: "final", start: dlClock(b), end: dlClock(p.end), value: "none" });
+      tip.remove();
+      if (!changes.length) return;
+      dayLog.sel = null;
+      dlBatch(changes);
+    };
+    handle.addEventListener("pointermove", move);
+    handle.addEventListener("pointerup", up);
+  });
+  return handle;
+}
+
+// ---- the plan lane: drag slots and lunch, resize them, drop tickets, fill the free block ----
+const dlPlanItems = (v) => v.plan.slots.map((s) => ({ kind: s.kind, ticket: s.kind === "slot" ? s.ticket : null, start: s.start, end: s.end }));
+
+// Puts `item` in the plan at its time: a slot it lands inside is split around it, and what comes after moves on as
+// far as needed. Touching pieces of one ticket join.
+function dlPlanPlace(list, item) {
+  const before = [], after = [];
+  for (const s of list.slice().sort((x, y) => x.start - y.start)) {
+    if (s.end <= item.start) before.push(s);
+    else if (s.start < item.start) { before.push({ ...s, end: item.start }); after.push({ ...s, start: item.start }); }
+    else after.push(s);
+  }
+  const out = [...before, { ...item }];
+  let cursor = item.end;
+  for (const s of after) {
+    const start = Math.max(s.start, cursor);
+    out.push({ ...s, start, end: start + (s.end - s.start) });
+    cursor = start + (s.end - s.start);
+  }
+  const tidy = [];
+  for (const s of out.filter((x) => x.end - x.start >= DL_SNAP && x.start < 24 * 60).sort((x, y) => x.start - y.start)) {
+    const last = tidy[tidy.length - 1];
+    s.end = Math.min(s.end, 24 * 60);
+    if (last && last.kind === "slot" && s.kind === "slot" && last.ticket === s.ticket && last.end === s.start) last.end = s.end;
+    else tidy.push({ ...s });
+  }
+  return tidy;
+}
+
+function dlPlanSave(items) {
+  const v = dayLog.view;
+  const used = new Set(items.filter((s) => s.kind === "slot").map((s) => s.ticket));
+  const out = [...v.plan.rows, ...v.plan.short].map((r) => r.ticket).filter((t) => !used.has(t));
+  dayLog.sel = null;
+  return dlChange("plan-slots", { slots: items.map(({ kind, ticket, start, end }) => ({ kind, ticket: kind === "slot" ? ticket : null, start, end })), out });
+}
+
+const dlPlanEnd = (items, v) => (items.length ? Math.max(...items.map((s) => s.end)) + v.plan.break : v.plan.start);
+
+// A ticket's minutes in the plan: through the automatic layout, or (once you laid it out by hand) by growing or
+// shrinking its last slots, and adding a slot after the plan when it has none.
+function dlPlanTicket(t, minutes, at) {
+  const v = dayLog.view;
+  minutes = Math.max(0, Math.round(minutes / 5) * 5);
+  if (!v.plan.manual) return dlChange("plan", { issue: t, minutes, ...(at ? { at } : {}) });
+  let items = dlPlanItems(v);
+  const mine = items.filter((s) => s.kind === "slot" && s.ticket === t);
+  let d = minutes - mine.reduce((n, s) => n + s.end - s.start, 0);
+  if (!d) return null;
+  if (d > 0 && mine.length) {
+    const last = mine[mine.length - 1];
+    items = dlPlanPlace(items.filter((s) => s !== last), { ...last, end: last.end + d });
+  } else if (d > 0) {
+    const start = at ? dlMinutes(at) : dlPlanEnd(items, v);
+    items = dlPlanPlace(items, { kind: "slot", ticket: t, start, end: start + d });
+  } else {
+    for (const s of mine.slice().reverse()) {
+      const cut = Math.min(s.end - s.start, -d);
+      s.end -= cut;
+      d += cut;
+      if (!d) break;
+    }
+    items = items.filter((s) => s.end - s.start >= DL_SNAP);
+  }
+  return dlPlanSave(items);
+}
+
+const DL_DRAG_TYPE = "text/x-daylog-ticket";
+// A ticket chip you can drag onto the plan lane.
+function dlDragChip(v, t, label) {
+  const chip = h("span", { class: "dl-dragchip", draggable: "true", title: `Drag ${t === "lunch" ? "lunch" : `#${t}`} onto the plan`, style: `--c:${t === "lunch" ? "#f2a33a" : dlColor(t)}` },
+    t === "lunch" ? svgIcon(DL_ICONS.cup, 12) : h("i"), label || (t === "lunch" ? "Lunch" : `#${t}`));
+  chip.addEventListener("dragstart", (e) => { e.dataTransfer.setData(DL_DRAG_TYPE, t); e.dataTransfer.setData("text/plain", t === "lunch" ? "Lunch" : `#${t}`); e.dataTransfer.effectAllowed = "copy"; });
+  return chip;
+}
+
+function dlPlanLane(v, from, to, pct, pos, fits, inner) {
+  const items = dlPlanItems(v);
+  const sel = dayLog.sel;
+  const free = dlFree(v);
+  const body = h("div", { class: "dl-lane-body dl-planlane" });
+  items.forEach((it, i) => {
+    const picked = sel && sel.type === "slot" && sel.index === i;
+    const lunch = it.kind === "lunch";
+    body.append(h("div", { class: `dl-blk dl-pslot${lunch ? " lunch" : dlKindClass(it.ticket)}${picked ? " sel" : ""}`, "data-i": i,
+      style: `${pos(it.start, it.end)};--c:${lunch ? "#f2a33a" : dlColor(it.ticket)}`,
+      title: `${dlClock(it.start)}–${dlClock(it.end)} ${lunch ? "Lunch" : `#${it.ticket} ${dlTitle(v, it.ticket)}`} · ${dlDur(it.end - it.start)}\nDrag to move, drag an edge to resize, click to edit` },
+    lunch ? [fits(it.start, it.end, 22) ? svgIcon(DL_ICONS.cup, 14) : null, fits(it.start, it.end, 70) ? h("small", {}, "Lunch") : null] : inner(it.ticket, it.start, it.end),
+    h("span", { class: "dl-grip start" }), h("span", { class: "dl-grip end" })));
+  });
+  if (free) {
+    body.append(h("div", { class: `dl-free${sel && sel.type === "free" ? " sel" : ""}`, style: pos(free.start, free.end),
+      title: `${dlDur(free.end - free.start)} left to hand out: click it, or drop a ticket on it` },
+    fits(free.start, free.end, 60) ? h("b", {}, `${dlDur(free.end - free.start)} free`) : null,
+    fits(free.start, free.end, 150) ? h("small", {}, "drop a ticket here") : null));
+  }
+  if (sel && sel.type === "prange") body.append(h("div", { class: "dl-ghost", style: pos(sel.start, sel.end) }, `${dlClock(sel.start)}–${dlClock(sel.end)}`));
+  if (!items.length && !free) body.append(h("span", { class: "dl-empty" }, v.off ? "day off" : "nothing planned"));
+
+  const rectAt = (x) => { const r = body.getBoundingClientRect(); return from + ((x - r.left) / r.width) * (to - from); };
+  const snap = (m) => Math.round(m / DL_SNAP) * DL_SNAP;
+  // Slots: drag to move, drag an edge to resize, click to edit. Empty spots: drag to make a new slot (dlDragCreate).
+  const track = (e, onMove, onUp) => {
+    body.setPointerCapture(e.pointerId);
+    const up = (ev) => { body.removeEventListener("pointermove", onMove); body.removeEventListener("pointerup", up); onUp(ev); };
+    body.addEventListener("pointermove", onMove);
+    body.addEventListener("pointerup", up);
+  };
+  body.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    const blk = e.target.closest(".dl-pslot");
+    if (e.target.closest(".dl-free")) {
+      e.preventDefault();
+      track(e, () => {}, () => { dayLog.sel = sel && sel.type === "free" ? null : { type: "free", ...free }; drawDayLog(currentView()); });
+      return;
+    }
+    if (!blk) return;
+    e.preventDefault();
+    const x0 = e.clientX;
+    const i = Number(blk.dataset.i), it = items[i];
+    const grip = e.target.closest(".dl-grip");
+    const mode = grip ? (grip.classList.contains("start") ? "start" : "end") : "move";
+    const prevEnd = Math.max(0, ...items.filter((s, j) => j !== i && s.end <= it.start).map((s) => s.end));
+    let a = it.start, b = it.end, moved = false;
+    const tip = h("span", { class: "dl-tip" });
+    track(e, (ev) => {
+      if (!moved && Math.abs(ev.clientX - x0) < 4) return;
+      if (!moved) { moved = true; blk.classList.add("dragging"); blk.append(tip); }
+      const d = snap(rectAt(ev.clientX) - rectAt(x0));
+      if (mode === "move") { a = Math.max(0, Math.min(24 * 60 - (it.end - it.start), it.start + d)); b = a + (it.end - it.start); }
+      else if (mode === "start") a = Math.min(it.end - DL_SNAP, Math.max(prevEnd, it.start + d));
+      else b = Math.min(24 * 60, Math.max(it.start + DL_SNAP, it.end + d));
+      blk.style.left = `${pct(a)}%`;
+      blk.style.width = `${pct(b) - pct(a)}%`;
+      tip.textContent = `${dlClock(a)}–${dlClock(b)} · ${dlDur(b - a)}`;
+    }, () => {
+      if (!moved) { dayLog.sel = sel && sel.type === "slot" && sel.index === i ? null : { type: "slot", index: i }; drawDayLog(currentView()); return; }
+      if (a === it.start && b === it.end) { drawDayLog(currentView()); return; }
+      dlPlanSave(dlPlanPlace(items.filter((_, j) => j !== i), { ...it, start: a, end: b }));
+    });
+  });
+  dlDragCreate(body, from, to, pct, "prange", ".dl-pslot, .dl-free");
+  // Tickets (and lunch) dropped from the plan list: on the free block they fill it, elsewhere 30 minutes there.
+  const marker = h("i", { class: "dl-dropline", hidden: true });
+  body.append(marker);
+  body.addEventListener("dragover", (e) => {
+    if (!e.dataTransfer.types.includes(DL_DRAG_TYPE)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+    marker.hidden = false;
+    marker.style.left = `${pct(snap(rectAt(e.clientX)))}%`;
+    marker.dataset.t = dlClock(snap(rectAt(e.clientX)));
+  });
+  body.addEventListener("dragleave", (e) => { if (!body.contains(e.relatedTarget)) marker.hidden = true; });
+  body.addEventListener("drop", (e) => {
+    const t = e.dataTransfer.getData(DL_DRAG_TYPE);
+    marker.hidden = true;
+    if (!t) return;
+    e.preventDefault();
+    const at = snap(rectAt(e.clientX));
+    const onFree = free && at >= free.start && at < free.end;
+    const lunch = t === "lunch";
+    const item = onFree && !lunch ? { kind: "slot", ticket: t, start: free.start, end: free.end }
+      : { kind: lunch ? "lunch" : "slot", ticket: lunch ? null : t, start: at, end: at + 30 };
+    let list = items;
+    if (lunch) list = list.filter((s) => s.kind !== "lunch");   // one lunch: dropping it again moves it
+    dlPlanSave(dlPlanPlace(list, item));
+  });
+  return body;
+}
+
+// The editor under the lanes: for a piece of Actual work, a stretch you dragged, an overlap, or something in the plan.
+function dlPanel(v) {
+  const sel = dayLog.sel;
+  if (!sel) {
+    return h("div", { class: "dl-hint" },
+      h("span", {}, h("b", {}, "Actual work: "), "click a piece to change it, drag its edges, drag on an empty spot to add work."),
+      h("span", {}, h("b", {}, "Plan: "), "drag slots and lunch to move them, drag an edge to resize, drag on an empty spot for a new slot, drop a ticket on the free block."),
+      v.overlaps.some((o) => !o.kept) ? h("span", { class: "dl-d-bad" }, "Red marks are two tickets at once: click one to decide.") : null);
+  }
+  const close = () => { dayLog.sel = null; drawDayLog(currentView()); };
+  const closeBtn = h("button", { type: "button", class: "tl-dialog-x", "aria-label": "Close", onclick: close }, "×");
+  if (sel.type === "slot" || sel.type === "free" || sel.type === "prange") return dlPlanPanel(v, sel, close, closeBtn);
+  if (sel.type === "overlap") {
+    const o = v.overlaps.find((x) => x.id === sel.id);
+    if (!o) { dayLog.sel = null; return null; }
+    const span = { start: dlClock(o.start), end: dlClock(o.end) };
+    const other = h("input", { type: "text", list: "dl-values", placeholder: "another ticket or activity", class: "dl-val" });
+    return h("div", { class: "dl-edit" },
+      h("header", {}, h("strong", {}, `${span.start}–${span.end} · ${o.tickets.map(dlLabel).join(" and ")} at once`), closeBtn),
+      h("p", { class: "note" }, "This time goes to neither ticket in the plan until you pick what it was."),
+      h("div", { class: "dl-edit-row" },
+        o.tickets.map((t) => h("button", { type: "button", class: "btn small", onclick: () => { dayLog.sel = null; dlChange("final", { ...span, value: t }); } }, h("span", { class: "dl-tk" }, h("i", { style: `background:${dlColor(t)}` }), `It was #${t}`))),
+        o.kept
+          ? h("button", { type: "button", class: "btn ghost small", onclick: () => { dayLog.sel = null; dlChange("unfix", { target: `check:${o.id}` }); } }, "Undo keep both")
+          : h("button", { type: "button", class: "btn ghost small", title: "Both ran at the same time; leave it like this", onclick: () => { dayLog.sel = null; dlChange("fix", { target: `check:${o.id}`, action: "dismiss" }); } }, "Keep both")),
+      h("form", { class: "dl-edit-row", onsubmit: (e) => { e.preventDefault(); if (other.value.trim()) { dayLog.sel = null; dlChange("final", { ...span, value: other.value.trim() }); } } },
+        other, h("button", { type: "submit", class: "btn ghost small" }, "It was this")));
+  }
+  const piece = sel.type === "piece" ? v.pieces.find((p) => p.key === sel.key && p.start === sel.start) : null;
+  if (sel.type === "piece" && !piece) { dayLog.sel = null; return null; }
+  const start = piece ? piece.start : sel.start, end = piece ? piece.end : sel.end;
+  const fromIn = h("input", { type: "time", step: "300", value: dlClock(start), "aria-label": "From" });
+  const toIn = h("input", { type: "time", step: "300", value: dlClock(end), "aria-label": "To" });
+  const valIn = h("input", { type: "text", list: "dl-values", class: "dl-val", value: piece ? dlValueText(piece.ticket) : "", placeholder: "#6402, Meeting, Release notes…", "aria-label": "It was" });
+  const problem = h("p", { class: "tl-modal-problem", role: "alert", hidden: true });
+  const say = (text) => { problem.textContent = text; problem.hidden = false; };
+  const sigs = piece ? (piece.signals || []).map((k) => v.signals.find((s) => s.key === k)).filter(Boolean) : [];
+  const session = sigs.find((s) => s.session)?.session;
+  const sessionKeys = session ? v.signals.filter((s) => s.session === session && !s.hidden).map((s) => s.key) : [];
+  const noneRepo = piece && String(piece.ticket).startsWith("none:") ? piece.ticket.slice(5) : null;
+  const repoKeys = noneRepo !== null ? v.signals.filter((s) => !s.ticket && !s.hidden && (s.repo || "") === noneRepo).map((s) => s.key) : [];
+  const scopes = [["time", "This time only"]];
+  if (piece && piece.kind === "auto" && sessionKeys.length > 1) scopes.push(["session", `The whole Claude session today (${sessionKeys.length} pieces)`]);
+  if (repoKeys.length > 1) scopes.push(["repo", `All work without a ticket in ${noneRepo || "this folder"} today (${repoKeys.length})`]);
+  const scopeEls = scopes.length > 1 ? h("fieldset", { class: "dl-scopes" }, h("legend", {}, "Apply to"),
+    scopes.map(([k, text], i) => h("label", {}, h("input", { type: "radio", name: `dl-scope-${start}`, value: k, checked: i === 0 }), text))) : null;
+  const rule = noneRepo ? h("input", { type: "checkbox" }) : null;
+  const save = () => {
+    const value = valIn.value.trim();
+    if (!value) { say("Write a ticket number or pick an activity."); return; }
+    const a = fromIn.value, b = toIn.value;
+    const scope = scopeEls ? (scopeEls.querySelector("input:checked") || {}).value : "time";
+    const changes = [];
+    if (scope === "session") changes.push({ action: "assign", keys: sessionKeys, value });
+    else if (scope === "repo") changes.push({ action: "assign", keys: repoKeys, value });
+    else {
+      if (!a || !b || dlMinutes(b) <= dlMinutes(a)) { say("The end time must be after the start time."); return; }
+      changes.push({ action: "final", start: a, end: b, value });
+    }
+    if (rule && rule.checked) changes.push({ action: "rule-add", field: "repo", value: noneRepo, target: value });
+    dayLog.sel = null;
+    dlBatch(changes);
+  };
+  const notWork = () => {
+    const a = fromIn.value, b = toIn.value;
+    if (!a || !b || dlMinutes(b) <= dlMinutes(a)) { say("The end time must be after the start time."); return; }
+    dayLog.sel = null;
+    dlChange("final", { start: a, end: b, value: "none" });
+  };
+  const head = piece
+    ? [h("strong", {}, `${dlClock(start)}–${dlClock(end)}`), dlChip(piece.ticket), dlTitle(v, piece.ticket) ? h("span", { class: "note" }, dlTitle(v, piece.ticket)) : null]
+    : [h("strong", {}, `New work ${dlClock(start)}–${dlClock(end)}`)];
+  const source = piece ? (piece.kind === "auto"
+    ? `Tracked from ${sigs.length} event${sigs.length === 1 ? "" : "s"}${piece.est ? " (estimated)" : ""}${piece.whole ? `; part of ${dlClock(piece.whole.start)}–${dlClock(piece.whole.end)}` : ""}`
+    : piece.kind === "repeating" ? "Your repeating entry (a change here applies to this day only)" : "Your entry") : "Work the tracking didn't see";
+  return h("form", { class: "dl-edit", style: `--c:${piece ? dlColor(piece.ticket) : "var(--accent)"}`, onsubmit: (e) => { e.preventDefault(); save(); } },
+    h("header", {}, h("span", { class: "dl-edit-title" }, svgIcon(DL_ICONS.actual, 14), head), closeBtn),
+    h("p", { class: "note" }, source),
+    h("div", { class: "dl-edit-row" },
+      h("label", { class: "dl-field" }, "From", fromIn), h("label", { class: "dl-field" }, "To", toIn),
+      h("label", { class: "dl-field grow" }, "It was", valIn)),
+    scopeEls,
+    rule ? h("label", { class: "dl-check-line" }, rule, `Always: work without a ticket in ${noneRepo || "this folder"} is this`) : null,
+    sigs.length ? h("details", { class: "dl-sigs-wrap" }, h("summary", {}, `Events (${sigs.length})`),
+      h("ul", { class: "dl-sigs" }, sigs.map((s) => h("li", {},
+        h("span", { class: "dl-t" }, s.end != null ? `${dlClock(s.start)}–${dlClock(s.end)}` : dlClock(s.start)),
+        h("span", {}, h("i", { class: `dl-dot s-${s.src}` }), ` ${DL_SOURCES[s.src]} · ${s.what}`, s.how ? h("small", { class: "note" }, ` · ticket by ${s.how}`) : null))))) : null,
+    problem,
+    h("footer", {},
+      h("button", { type: "submit", class: "btn" }, "Save"),
+      h("button", { type: "button", class: "btn ghost", title: "That time was not work: it leaves Actual work", onclick: notWork }, "Not work"),
+      piece && piece.kind !== "auto" ? h("button", { type: "button", class: "btn ghost", title: "Remove your entries here, so what was tracked counts again",
+        onclick: () => { dayLog.sel = null; dlChange("final-clear", { start: dlClock(start), end: dlClock(end) }); } }, "Back to tracked") : null,
+      h("span", { class: "dl-spacer" }),
+      h("button", { type: "button", class: "btn ghost", onclick: close }, "Cancel")));
+}
+
+// The editor for a plan slot, the free block or a stretch you dragged in the plan lane.
+function dlPlanPanel(v, sel, close, closeBtn) {
+  const items = dlPlanItems(v);
+  const it = sel.type === "slot" ? items[sel.index] : null;
+  if (sel.type === "slot" && !it) { dayLog.sel = null; return null; }
+  const start = it ? it.start : sel.start, end = it ? it.end : sel.end;
+  const fromIn = h("input", { type: "time", step: "300", value: dlClock(start), "aria-label": "From" });
+  const toIn = h("input", { type: "time", step: "300", value: dlClock(end), "aria-label": "To" });
+  const valIn = h("input", { type: "text", list: "dl-plan-values", class: "dl-val", value: it ? (it.kind === "lunch" ? "Lunch" : `#${it.ticket}`) : "", placeholder: "#6402 or Lunch", "aria-label": "Ticket" });
+  const problem = h("p", { class: "tl-modal-problem", role: "alert", hidden: true });
+  const say = (text) => { problem.textContent = text; problem.hidden = false; };
+  const put_ = (value) => {
+    const a = dlMinutes(fromIn.value), b = dlMinutes(toIn.value);
+    if (!fromIn.value || !toIn.value || b <= a) { say("The end time must be after the start time."); return; }
+    const text = String(value || "").trim();
+    const lunch = /^lunch$/i.test(text);
+    const ticket = text.replace(/^#/, "");
+    if (!lunch && !dlIsTicket(ticket)) { say("A plan slot is a ticket number (activities are spread over tickets) or Lunch."); return; }
+    let list = sel.type === "slot" ? items.filter((_, j) => j !== sel.index) : items;
+    if (lunch) list = list.filter((s) => s.kind !== "lunch");
+    dlPlanSave(dlPlanPlace(list, { kind: lunch ? "lunch" : "slot", ticket: lunch ? null : ticket, start: a, end: b }));
+  };
+  const quick = [...v.plan.rows, ...v.plan.short].map((r) => r.ticket);
+  const title = it ? (it.kind === "lunch" ? "Lunch" : `#${it.ticket}`) : sel.type === "free" ? `Hand out ${dlDur(end - start)}` : "New plan slot";
+  return h("form", { class: "dl-edit plan", style: `--c:${it && it.kind === "slot" ? dlColor(it.ticket) : it ? "#f2a33a" : "var(--accent)"}`, onsubmit: (e) => { e.preventDefault(); put_(valIn.value); } },
+    h("header", {}, h("span", { class: "dl-edit-title" }, svgIcon(DL_ICONS.plan, 14), h("strong", {}, `${dlClock(start)}–${dlClock(end)}`), h("span", {}, title),
+      it && it.kind === "slot" && dlTitle(v, it.ticket) ? h("span", { class: "note" }, dlTitle(v, it.ticket)) : null), closeBtn),
+    h("p", { class: "note" }, it ? "A slot of your plan. Dropping it on another slot splits that one around it; what comes after moves on." : "Pick a ticket for this time, or Lunch."),
+    quick.length || !items.some((s) => s.kind === "lunch") ? h("div", { class: "dl-quick" },
+      quick.map((t) => h("button", { type: "button", class: "dl-dragchip as-btn", style: `--c:${dlColor(t)}`, onclick: () => put_(`#${t}`) }, h("i"), `#${t}`)),
+      h("button", { type: "button", class: "dl-dragchip as-btn", style: "--c:#f2a33a", onclick: () => put_("Lunch") }, svgIcon(DL_ICONS.cup, 12), "Lunch")) : null,
+    h("div", { class: "dl-edit-row" },
+      h("label", { class: "dl-field" }, "From", fromIn), h("label", { class: "dl-field" }, "To", toIn),
+      h("label", { class: "dl-field grow" }, "Ticket", valIn)),
+    h("datalist", { id: "dl-plan-values" }, h("option", { value: "Lunch" }), quick.map((t) => h("option", { value: `#${t}` }, dlTitle(v, t)))),
+    problem,
+    h("footer", {},
+      h("button", { type: "submit", class: "btn" }, "Save"),
+      it ? h("button", { type: "button", class: "btn ghost dl-danger", onclick: () => dlPlanSave(items.filter((_, j) => j !== sel.index)) }, "Remove from plan") : null,
+      h("span", { class: "dl-spacer" }),
+      h("button", { type: "button", class: "btn ghost", onclick: close }, "Cancel")));
+}
+
+// ---- the plan card: your minutes per ticket, laid out as timesheet slots ----
+function dlPlan(v) {
+  const p = v.plan;
+  const head = h("div", { class: "dl-head" }, h("h3", {}, "Plan"),
+    h("span", { class: `dl-mode${p.manual ? " manual" : ""}` }, p.manual ? "laid out by you" : "automatic layout"),
+    p.left > 0 ? h("span", { class: "dl-left" }, `${dlDur(p.left)} left`)
+      : p.left < 0 ? h("span", { class: "dl-left over" }, `${dlDur(-p.left)} over`)
+        : v.target ? h("span", { class: "dl-left done" }, "all handed out ✓") : null,
+    h("span", { class: "dl-head-right dl-acts" },
+      p.manual ? h("button", { type: "button", class: "btn ghost small", title: "Lay the same minutes out again automatically", onclick: () => dlChange("plan-auto", {}) }, "Auto layout") : null,
+      p.manual || p.rows.some((r) => r.edited) || p.short.some((r) => r.edited) ? h("button", { type: "button", class: "btn ghost small", title: "Every ticket back to its actual time, automatic layout", onclick: () => dlChange("plan-reset", {}) }, "Reset") : null,
+      p.slots.length ? h("button", { type: "button", class: "btn small", title: "Copy every slot, one per line", onclick: () => dlCopyText(p.slots.filter((s) => s.kind === "slot").map(dlSlotLine).join("\n"), "the plan") }, "Copy all") : null));
+  if (v.off) {
+    return h("section", { class: "dl-panel dl-plancard" }, head, h("p", { class: "dl-clear note" }, "A day off: nothing to plan. ",
+      h("button", { type: "button", class: "btn link", onclick: () => dlChange("day", { off: false }) }, "Plan this day anyway")));
+  }
+  const set = (t, minutes, at) => dlPlanTicket(t, minutes, at);
+  const row = (r) => {
+    const input = h("input", { type: "text", class: "dl-min", value: dlDur(r.minutes), "aria-label": `Minutes for #${r.ticket}`, spellcheck: "false" });
+    const commit = () => {
+      const m = dlParseDur(input.value);
+      if (m === null) { toast("Write a time like 2h 05m, 125 or 2:05.", true); input.value = dlDur(r.minutes); return; }
+      if (m !== r.minutes) set(r.ticket, m);
+    };
+    input.addEventListener("change", commit);
+    input.addEventListener("keydown", (e) => { if (e.key === "Escape") { input.value = dlDur(r.minutes); input.blur(); } });
+    const share = r.actual ? Math.min(100, (r.actual / Math.max(r.minutes, r.actual)) * 100) : 0;
+    return h("li", { class: "dl-prow", style: `--c:${dlColor(r.ticket)}` },
+      h("div", { class: "dl-prow-main" },
+        dlDragChip(v, r.ticket),
+        r.title ? h("span", { class: "dl-sheet-title", title: r.title }, r.title) : null,
+        r.type ? h("span", { class: "dl-sheet-type" }, r.type) : null),
+      h("div", { class: "dl-prow-bar", title: `Actual ${dlDur(r.actual)} · planned ${dlDur(r.minutes)}` },
+        h("i", { style: `width:${share}%` }), h("span", {}, r.actual ? `${dlDur(r.actual)} actual` : "no trace")),
+      h("div", { class: "dl-stepper" },
+        h("button", { type: "button", "aria-label": "5 minutes less", onclick: () => set(r.ticket, r.minutes - 5) }, "−"),
+        input,
+        h("button", { type: "button", "aria-label": "5 minutes more", onclick: () => set(r.ticket, r.minutes + 5) }, "+")),
+      h("div", { class: "dl-acts" },
+        p.left > 0 ? h("button", { type: "button", class: "btn ghost small", title: `Give this ticket the ${dlDur(p.left)} left`, onclick: () => set(r.ticket, r.minutes + p.left) }, "Rest here") : null,
+        r.edited && !p.manual ? h("button", { type: "button", class: "btn ghost small", title: `Back to its actual time (${dlDur(r.default)})`, "aria-label": "Back to its actual time", onclick: () => dlChange("plan-reset", { issue: r.ticket }) }, "↺") : null,
+        h("button", { type: "button", class: "btn ghost small", title: "Take it out of the plan", "aria-label": "Take it out of the plan", onclick: () => set(r.ticket, 0) }, "×")));
+  };
+  const addTicket = h("input", { type: "text", list: "dl-tickets", inputmode: "numeric", placeholder: "ticket", "aria-label": "Ticket to add", class: "dl-add-t" });
+  const addMin = h("input", { type: "text", placeholder: "30m", "aria-label": "Minutes", class: "dl-min" });
+  const addAt = h("input", { type: "time", step: "300", "aria-label": "Around", title: "Where in the day it goes (optional)" });
+  const addForm = h("form", { class: "dl-addrow", onsubmit: (e) => {
+    e.preventDefault();
+    const issue = addTicket.value.trim().replace(/^#/, "");
+    const m = dlParseDur(addMin.value || "30");
+    if (!dlIsTicket(issue)) { toast("A ticket is its number, like 6327.", true); return; }
+    if (!m) { toast("Write a time like 45m or 1h.", true); return; }
+    set(issue, m, addAt.value || null);
+  } }, h("span", { class: "note" }, "Add a ticket without a trace"), addTicket, addMin, h("span", { class: "note" }, "around"), addAt, h("button", { type: "submit", class: "btn ghost small" }, "Add"));
+  const hasLunch = p.slots.some((s) => s.kind === "lunch");
+  const palette = h("div", { class: "dl-palette" }, h("span", { class: "note" }, "Drag onto the plan:"),
+    p.rows.map((r) => dlDragChip(v, r.ticket)), p.short.map((r) => dlDragChip(v, r.ticket, `#${r.ticket} · ${dlDur(r.actual)}`)),
+    hasLunch ? null : dlDragChip(v, "lunch"));
+  const short = p.short.length ? h("p", { class: "dl-short note" }, "Not in the plan: ", p.short.flatMap((r, i) => [i ? ", " : "",
+    h("button", { type: "button", class: "btn link", title: `Add #${r.ticket} with ${dlDur(Math.max(15, Math.round(r.actual / 5) * 5))}`, onclick: () => set(r.ticket, Math.max(15, Math.round(r.actual / 5) * 5)) }, `+ #${r.ticket}`),
+    ` ${dlDur(r.actual)}`])) : null;
+  const slots = p.slots.length ? h("ol", { class: "dl-slotlist" }, p.slots.map((s) => (s.kind === "lunch"
+    ? h("li", { class: "lunch" }, h("span", { class: "dl-t" }, `${dlClock(s.start)}–${dlClock(s.end)}`), h("span", { class: "dl-lunchtag" }, svgIcon(DL_ICONS.cup, 12), "Lunch"), h("span", { class: "dl-dur" }, dlDur(s.minutes)), h("span"))
+    : h("li", { style: `--c:${dlColor(s.ticket)}` }, h("span", { class: "dl-t" }, `${dlClock(s.start)}–${dlClock(s.end)}`),
+      h("span", { class: "dl-sheet-task" }, dlChip(s.ticket), s.title ? h("span", { class: "dl-sheet-title" }, s.title) : null, s.type ? h("span", { class: "dl-sheet-type" }, s.type) : null),
+      h("span", { class: "dl-dur" }, dlDur(s.minutes)),
+      h("button", { type: "button", class: "btn ghost small", title: "Copy this slot", onclick: () => dlCopyText(dlSlotLine(s), "the slot") }, "Copy"))))) : null;
+  const done = p.slots.length ? h("p", { class: "dl-slotfoot note" }, `Ends ${dlClock(p.end)}`,
+    p.after >= 5 && p.left <= 0 ? ` · the laptop was on ${dlDur(p.after)} longer, not logged` : "") : null;
+  return h("section", { class: "dl-panel dl-plancard", "aria-label": "Plan" }, head,
+    p.rows.length ? h("ul", { class: "dl-prows" }, p.rows.map(row))
+      : h("p", { class: "dl-clear note" }, "Nothing planned yet: your actual work on tickets shows up here, or add a ticket below."),
+    short, palette, addForm,
+    slots ? h("div", { class: "dl-subhead" }, "Timesheet slots") : null, slots, done);
+}
+const dlSlotLine = (s) => `${dlClock(s.start)}–${dlClock(s.end)}  #${s.ticket}${s.title ? ` ${s.title}` : ""}${s.type ? `  [${s.type}]` : ""}  ${dlDur(s.minutes)}`;
+
+async function dlCopyText(text, what) {
+  try { await navigator.clipboard.writeText(text); toast(`Copied ${what}. Paste it into your Timeline timesheet.`); }
+  catch { toast(`Couldn't copy. ${text}`, true); }
+}
+
+// ---- checks: only what is worth fixing ----
+const DL_LEVEL = { missing: { i: "✗", c: "var(--blocked)" }, warn: { i: "!", c: "var(--progress)" } };
+
+function dlChecks(v) {
+  const keep = async (c) => {
+    const note = await askDialog({ title: "Keep as is", text: c.text, label: "Why (optional)", placeholder: "Logged under #6402, not billable, internal…", ok: "Keep as is" });
+    if (note !== null) dlChange("fix", { target: `check:${c.id}`, action: "dismiss", note });
+  };
+  const item = (c) => {
+    const lv = DL_LEVEL[c.level] || DL_LEVEL.warn;
+    const acts = c.id.startsWith("miss:")
+      ? [h("button", { type: "button", class: "btn small", title: "Put it in this day's plan with its actual time", onclick: () => dlChange("plan", { issue: c.issue, minutes: Math.max(15, Math.round(c.minutes / 5) * 5) }) }, "Add to plan"),
+        h("button", { type: "button", class: "btn ghost small", onclick: () => keep(c) }, "Keep as is")]
+      : [h("a", { class: "btn small", href: v.timesheet_url, target: "_blank", rel: "noopener noreferrer" }, "Open timesheet ↗"),
+        h("button", { type: "button", class: "btn ghost small", onclick: () => keep(c) }, "Keep as is")];
+    return h("li", { style: `--dl-c:${lv.c}` }, h("span", { class: "dl-st", style: `--dl-c:${lv.c}` }, lv.i),
+      h("span", { class: "dl-w" }, h("b", {}, c.text), c.sub ? h("small", {}, ` · ${c.sub}`) : null), h("span", { class: "dl-acts" }, acts));
+  };
+  const fine = [];
+  if (!v.checks.length) {
+    if (v.off) fine.push("A day off.");
+    else if (v.day === v.today) fine.push(v.slots.length ? "Every ticket you worked on is in your timesheet." : "Today: hand out the plan, then copy it into Timeline.");
+    else if (v.status === "nothing") fine.push("Nothing recorded and no timesheet.");
+    else fine.push(`Timesheet ${v.timesheet && v.timesheet.is_submitted ? "submitted" : "there"}, ${dlDur(v.totals.logged)} logged, every ticket with work is in it.`);
+  }
+  const overlaps = v.overlaps.filter((o) => !o.kept);
+  const earlier = (v.earlier || []).filter((d) => d.day !== v.day);
+  return h("section", { class: "dl-panel", "aria-label": "Checks" },
+    h("div", { class: "dl-head" }, h("h3", {}, "Checks"), h("span", { class: "note" }, v.checks.length ? `${v.checks.length} to look at` : "nothing to fix")),
+    h("div", { class: "dl-body dl-checks" },
+      v.checks.length ? h("ul", { class: "dl-attn" }, v.checks.map(item)) : h("p", { class: "dl-clear" }, fine),
+      overlaps.length ? h("div", { class: "dl-sub" }, h("h3", {}, "Two tickets at once"),
+        overlaps.map((o) => h("button", { type: "button", class: "dl-ovrow", onclick: () => { dayLog.sel = { type: "overlap", id: o.id }; drawDayLog(currentView()); document.querySelector(".dl-daypanel")?.scrollIntoView({ behavior: "smooth", block: "start" }); } },
+          h("span", { class: "dl-t" }, `${dlClock(o.start)}–${dlClock(o.end)}`), h("span", { class: "dl-tks" }, o.tickets.map(dlChip)), h("span", { class: "note" }, "decide")))) : null,
+      v.dismissed.length ? h("div", { class: "dl-sub" }, h("h3", {}, "Kept as is"),
+        v.dismissed.map((d) => h("div", { class: "dl-kept" }, h("span", {}, d.text, d.note ? h("span", { class: "note" }, ` · ${d.note}`) : null),
+          h("button", { type: "button", class: "btn link", onclick: () => dlChange("unfix", { target: `check:${d.id}` }) }, "Undo")))) : null,
+      earlier.length ? h("div", { class: "dl-sub" }, h("h3", {}, "Earlier days to look at"),
+        h("div", { class: "dl-earlier" }, earlier.map((d) => h("a", { class: "dl-chip", href: `#/daylog/${d.day}` }, `${dlDayLabel(d.day)} · ${d.open}`)))) : null));
+}
+
+// ---- folded sections: every event, rules, corrections, note ----
+function dlEventsNote(v) {
+  const loose = v.signals.filter((s) => !s.ticket && !s.hidden).length;
+  return `${v.signals.length} events${loose ? ` · ${loose} without a ticket` : ""}`;
+}
+
+function dlEvents(v) {
+  const loose = v.signals.filter((s) => !s.ticket && !s.hidden);
+  const byRepo = new Map();
+  for (const s of loose) byRepo.set(s.repo || "", [...(byRepo.get(s.repo || "") || []), s.key]);
+  const bulk = [...byRepo.entries()].map(([repo, keys]) => {
+    const input = h("input", { type: "text", list: "dl-values", placeholder: "#6402 or an activity", class: "dl-val" });
+    const always = h("input", { type: "checkbox" });
+    return h("form", { class: "dl-addrow", onsubmit: (e) => {
+      e.preventDefault();
+      const value = input.value.trim();
+      if (!value) return;
+      const changes = [{ action: "assign", keys, value }];
+      if (always.checked && repo) changes.push({ action: "rule-add", field: "repo", value: repo, target: value });
+      dlBatch(changes);
+    } }, h("span", {}, h("b", {}, `${keys.length} without a ticket`), ` in ${repo || "an unknown folder"}:`), input,
+    repo ? h("label", { class: "dl-check-line" }, always, "always") : null, h("button", { type: "submit", class: "btn small" }, "Assign all"));
+  });
+  const entries = v.entries.map((e) => ({ manual: e, key: e.key, src: "manual", start: dlMinutes(e.start), end: dlMinutes(e.end),
+    ticket: e.kind === "ticket" ? e.issue_number : e.kind, what: e.note || (e.source === "repeating" ? "Repeating entry" : "Your entry") }));
+  const list = [...v.signals, ...entries].sort((a, b) => a.start - b.start || String(a.key).localeCompare(String(b.key)));
+  const ticketCell = (s) => {
+    if (s.manual) return h("span", {}, dlLabel(s.ticket));
+    if (s.ticket) {
+      return h("span", { class: "dl-ticket-cell" }, dlChip(s.ticket),
+        s.assigned ? h("button", { type: "button", class: "btn link", onclick: () => dlChange("unfix", { target: `event:${s.key}` }) }, "undo") : h("small", { class: "note" }, s.how || ""));
+    }
+    const input = h("input", { type: "text", list: "dl-values", placeholder: "ticket", "aria-label": "Ticket or activity", class: "dl-assign-input" });
+    return h("form", { class: "dl-assign", onsubmit: (e) => { e.preventDefault(); const value = input.value.trim(); if (value) dlChange("assign", { keys: [s.key], value }); } },
+      input, h("button", { type: "submit", class: "btn small" }, "Assign"));
+  };
+  return h("div", {},
+    bulk.length ? h("div", { class: "dl-body dl-bulk" }, bulk) : null,
+    list.length ? h("div", { class: "dl-scroll" }, h("table", { class: "dl-table dl-events" },
+      h("thead", {}, h("tr", {}, h("th", {}, "Time"), h("th", {}, "Source"), h("th", {}, "Ticket"), h("th", {}, "What"), h("th", {}))),
+      h("tbody", {}, list.map((s) => h("tr", { class: s.hidden ? "hidden" : null },
+        h("td", { class: "dl-t" }, s.end != null ? `${dlClock(s.start)}–${dlClock(s.end)}` : dlClock(s.start)),
+        h("td", {}, h("span", { class: "dl-src" }, h("i", { class: `dl-dot s-${s.src}` }), DL_SOURCES[s.src])),
+        h("td", {}, ticketCell(s)),
+        h("td", {}, s.what, s.repo ? h("span", { class: "note" }, ` · ${s.repo}`) : null, s.housekeeping ? h("span", { class: "note", title: "Managing a ticket: it only widens work on the same ticket" }, " · managing") : null),
+        h("td", { class: "r" }, s.manual
+          ? h("button", { type: "button", class: "btn ghost small", onclick: () => dlEditor({ entry: s.manual }) }, "Edit")
+          : s.hidden
+            ? h("button", { type: "button", class: "btn ghost small", onclick: () => dlChange("unfix", { target: `event:${s.key}` }) }, "Restore")
+            : h("button", { type: "button", class: "btn ghost small", title: "Leave this event out of the day", onclick: () => dlChange("fix", { target: `event:${s.key}`, action: "hide" }) }, "Hide")))))))
+      : h("p", { class: "dl-clear note" }, "No events on this day."));
+}
+
+function dlRules(v) {
+  const repos = [...new Set(v.signals.map((s) => s.repo).filter(Boolean))];
+  const branches = [...new Set(v.signals.map((s) => s.branch).filter(Boolean))];
+  const field = h("select", { "aria-label": "Rule for" }, h("option", { value: "repo" }, "Repo"), h("option", { value: "branch" }, "Branch"));
+  const value = h("input", { type: "text", list: "dl-rule-values", placeholder: "timeline-mcp", "aria-label": "Repo or branch" });
+  const target = h("input", { type: "text", list: "dl-values", placeholder: "#6402 or Other work", class: "dl-val", "aria-label": "Is" });
+  const options = h("datalist", { id: "dl-rule-values" }, (field.value === "branch" ? branches : repos).map((x) => h("option", { value: x })));
+  field.addEventListener("change", () => put(options, (field.value === "branch" ? branches : repos).map((x) => h("option", { value: x }))));
+  return h("div", { class: "dl-body" },
+    h("p", { class: "note" }, "Work without a ticket in a repo (or on a branch) gets this ticket or activity, on every day. A ticket found from the work itself always wins."),
+    v.rules.length ? h("ul", { class: "dl-corr" }, v.rules.map((r) => h("li", {}, h("span", {}), h("span", {}, r.text),
+      h("button", { type: "button", class: "btn link", onclick: () => dlChange("rule-delete", { id: r.id }) }, "Delete")))) : null,
+    h("form", { class: "dl-addrow", onsubmit: (e) => {
+      e.preventDefault();
+      if (value.value.trim() && target.value.trim()) dlChange("rule-add", { field: field.value, value: value.value.trim(), target: target.value.trim() });
+    } }, field, value, h("span", { class: "note" }, "is"), target, h("button", { type: "submit", class: "btn ghost small" }, "Add rule"), options));
+}
+
+function dlCorrections(v) {
+  const undo = (c) => {
+    const btn = (text, fn) => h("button", { type: "button", class: "btn link", onclick: fn }, text);
+    if (c.undo.fix) return btn("Undo", () => dlChange("unfix", { target: c.undo.fix }));
+    if (c.undo.entry) return btn("Delete", () => dlChange("entry-delete", { key: c.undo.entry }));
+    if (c.undo.plan) return btn("Undo", () => dlChange("plan-reset", { issue: c.undo.plan }));
+    if (c.undo.day) return btn("Undo", () => dlChange("day", { target: null, off: false }));
+    if (c.undo.stop) return btn("Stop repeating", async () => {
+      if (await confirmDialog({ title: "Stop repeating?", text: "It stays on the days before this one and is gone from this day on.", ok: "Stop repeating" })) dlChange("entry-stop", { key: c.undo.stop });
+    });
+    return null;
+  };
+  return v.corrections.length
+    ? h("ul", { class: "dl-corr" }, v.corrections.map((c) => h("li", {}, h("span", { class: "dl-t" }, c.at ? c.at.slice(11, 16) : ""), h("span", {}, c.text), undo(c))))
+    : h("p", { class: "dl-clear note" }, "No corrections on this day. They stay on this computer and never go to Timeline.");
+}
+
+function dlNote(v) {
+  const note = h("textarea", { id: "dl-note", rows: "4", "aria-label": "Day note", placeholder: "For yourself: why this day looks the way it does." });
+  note.value = v.review.note || "";
+  note.addEventListener("blur", () => { if (note.value !== (v.review.note || "")) dlChange("review", { note: note.value }); });
+  return h("div", { class: "dl-body" }, note);
+}
+
+// ---- the last two weeks, one line a day ----
+function dlWeeks(v) {
+  return h("section", { class: "dl-panel", "aria-labelledby": "dl-h-weeks" },
+    h("div", { class: "dl-head" }, h("h3", { id: "dl-h-weeks" }, "Last two weeks"), h("span", { class: "note" }, "click a day")),
+    h("div", { class: "dl-weeks" }, v.weeks.map((w) => {
+      const st = DL_STATUS[w.status] || DL_STATUS.ok;
+      return h("a", { class: `dl-wk${w.day === v.day ? " sel" : ""}`, href: `#/daylog/${w.day}`, title: st.text },
+        h("span", { class: "dl-st", style: `--dl-c:${st.c}` }, st.i),
+        h("b", {}, dlDayLabel(w.day)),
+        h("span", { class: "note" }, st.text),
+        h("span", { class: "dl-t" }, w.start != null ? `${dlClock(w.start)}–${dlClock(w.end)}` : "–"),
+        h("span", { class: "dl-dur", title: "Actual work" }, w.actual ? dlDur(w.actual) : "–"),
+        h("span", { class: "dl-dur", title: "Logged in Timeline of the target" }, `${dlDur(w.logged)} / ${w.target ? dlDur(w.target) : "–"}`),
+        w.missed ? h("span", { class: "dl-d-bad" }, `${w.missed} missing`) : h("span", {}));
+    })));
+}
+
+// The editor for entries you add by hand (once, or every workday) and for your own entries in Every event.
+function dlEditor({ entry, isNew, ticket, start, end }) {
+  const v = dayLog.view;
+  const current = isNew ? ticket || "" : entry.kind === "ticket" ? entry.issue_number : entry.kind;
+  const kind = entry ? entry.kind : (!current || dlIsTicket(current) ? "ticket" : current);
+  const from = isNew ? start : dlMinutes(entry.start);
+  const to = isNew ? end : dlMinutes(entry.end);
+  const kindSel = h("select", { id: "dl-ed-kind" }, v.kinds.map(([val, label]) => h("option", { value: val, selected: val === kind }, label)));
+  const ticketIn = h("input", { type: "text", id: "dl-ed-ticket", list: "dl-tickets", inputmode: "numeric", placeholder: "e.g. 6110", value: dlIsTicket(current) ? current : "" });
+  const ticketField = h("label", { class: "dl-field" }, "Ticket", ticketIn);
+  const sync = () => { ticketField.hidden = kindSel.value !== "ticket"; };
+  kindSel.addEventListener("change", sync);
+  const fromIn = h("input", { type: "time", id: "dl-ed-from", step: "300", value: dlClock(from) });
+  const toIn = h("input", { type: "time", id: "dl-ed-to", step: "300", value: dlClock(to) });
+  const noteIn = h("input", { type: "text", id: "dl-ed-note", placeholder: "Optional, e.g. call with the customer", value: (entry && entry.note) || "" });
+  const repeat = h("input", { type: "checkbox", id: "dl-ed-repeat" });
+  const problem = h("p", { class: "tl-modal-problem", role: "alert", hidden: true });
+  const dialog = h("dialog", { class: "tl-dialog dl-editor", "aria-labelledby": "dl-ed-title" });
+  const close = () => dialog.close();
+  const done = async (action, body) => { if (await dlChange(action, body)) close(); };
+  const save = () => {
+    const kindVal = kindSel.value, issue = ticketIn.value.trim().replace(/^#/, "");
+    const a = fromIn.value, b = toIn.value;
+    if (!a || !b || dlMinutes(b) <= dlMinutes(a)) { problem.textContent = "The end time must be after the start time."; problem.hidden = false; return; }
+    if (kindVal === "ticket" && !dlIsTicket(issue)) { problem.textContent = "Write the ticket number, like 6110, or pick an activity."; problem.hidden = false; return; }
+    const note = noteIn.value.trim();
+    if (isNew) done("entry", { kind: kindVal, issue, start: a, end: b, note, repeat: repeat.checked });
+    else done("entry-update", { key: entry.key, kind: kindVal, issue, start: a, end: b, note });
+  };
+  const title = isNew ? "Add" : entry.source === "repeating" ? "Edit this day of a repeating entry" : "Edit your entry";
+  const sub = isNew ? `${dlDayLabel(v.day, true)} · kept on this computer, not sent to Timeline`
+    : entry.source === "repeating" ? "A change here applies to this day only." : `Added by you · ${dlDayLabel(v.day, true)}`;
+  const extra = [];
+  if (entry && entry.source === "manual") extra.push(h("button", { type: "button", class: "btn ghost dl-danger", onclick: () => done("entry-delete", { key: entry.key }) }, "Delete"));
+  if (entry && entry.source === "repeating") {
+    extra.push(h("button", { type: "button", class: "btn ghost", onclick: () => done("entry-delete", { key: entry.key }) }, "Skip this day"));
+    extra.push(h("button", { type: "button", class: "btn ghost dl-danger", onclick: () => done("entry-stop", { key: entry.key }) }, "Stop repeating"));
+  }
+  const form = h("form", { onsubmit: (e) => { e.preventDefault(); save(); } },
+    h("header", {}, h("h2", { id: "dl-ed-title" }, title), h("button", { type: "button", class: "tl-dialog-x", "aria-label": "Close", onclick: close }, "×")),
+    h("p", { class: "note dl-ed-sub" }, sub),
+    h("label", { class: "dl-field" }, "What", kindSel),
+    ticketField,
+    h("div", { class: "dl-row2" }, h("label", { class: "dl-field" }, "From", fromIn), h("label", { class: "dl-field" }, "To", toIn)),
+    h("label", { class: "dl-field" }, "Note", noteIn),
+    isNew ? h("label", { class: "dl-check-line" }, repeat, "Repeat every workday (stand-up, fixed meetings)") : null,
+    problem,
+    h("footer", {}, extra, h("span", { class: "dl-spacer" }),
+      h("button", { type: "button", class: "btn ghost", onclick: close }, "Cancel"),
+      h("button", { type: "submit", class: "btn" }, "Save")));
+  dialog.append(form);
+  dialog.addEventListener("close", () => dialog.remove());
+  document.body.append(dialog);
+  sync();
+  dialog.showModal();
+  (ticketField.hidden ? fromIn : ticketIn).focus();
+}
 
 // ---- where a page's data comes from ---------------------------------------
 // Icons only: a green signal = read from Timeline when the page opens or refreshes, a blue database = our
@@ -5502,7 +6588,7 @@ const SOURCE_ICONS = {
     path: "M6 3v12M18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM18 9a9 9 0 0 1-9 9" },
 };
 const PAGE_SOURCES = {
-  today: ["live", "cache", "db", "git"], planner: ["live", "cache", "db", "git"], workflows: ["live", "cache", "db"], changes: ["db"],
+  today: ["live", "cache", "db", "git"], daylog: ["live", "db", "git"], planner: ["live", "cache", "db", "git"], workflows: ["live", "cache", "db"], changes: ["db"],
   coverage: ["db", "git"], releases: ["live", "db", "git"], task: ["live", "db", "git"], jira: ["live", "db"],
 };
 
@@ -5524,6 +6610,7 @@ const HELP_SOURCE_NAME = { live: "Live from Timeline", cache: "Short-lived copy 
 
 const HELP_TOPIC_ICON = {
   today: "M12 2l2.4 7.2H22l-6 4.4 2.3 7.2L12 16.4 5.7 20.8 8 13.6 2 9.2h7.6z",
+  daylog: "M8 2v4M16 2v4M3 10h18M5 4h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM12 14v3l2 1",
   planner: "M3 4h18v4H3zM3 12h8v8H3zM15 12h6v8h-6z",
   workflows: "M6 3v12M18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM18 9a9 9 0 0 1-9 9",
   changes: "M7 4 3 8l4 4M3 8h14M17 20l4-4-4-4M21 16H7",
@@ -5553,6 +6640,9 @@ async function showHelp(arg) {
   const about = await api("/api/about").catch(() => null);
   const sched = about && about.schedule;
   const fill = (text) => text.replace("{planner_cache}", about ? String(about.planner_cache_minutes) : "5")
+    .replace("{roadmap}", about ? String(about.roadmap_cache_minutes) : "10")
+    .replace("{status_reuse}", about ? String(about.status_reuse_minutes) : "10")
+    .replace("{daylog_off}", sched ? String(sched.daylog_off_hours_minutes) : "180").replace("{daylog}", sched ? String(sched.daylog_minutes) : "60")
     .replace("{coverage_off}", sched ? String(sched.coverage_off_hours_minutes) : "180").replace("{coverage}", sched ? String(sched.coverage_minutes) : "60");
   const icon = (k) => h("span", { class: `src ${k}` }, svgIcon(SOURCE_ICONS[k].path, 16));
   const list = (items) => items && items.length ? h("ul", { class: "help-list" }, items.map((t) => h("li", {}, fill(t)))) : null;
@@ -5661,13 +6751,14 @@ async function route(force) {
   let label = "Today";
   clearTimeout(changesTimer);
   clearTimeout(flowListTimer);
+  clearTimeout(dayLog.timer);
   for (const tab of document.querySelectorAll(".tabs a")) {
     if (tab.dataset.view === name) { tab.setAttribute("aria-current", "page"); label = tab.textContent; }
     else tab.removeAttribute("aria-current");
   }
   if (name === "help") label = "Help";
   document.getElementById("page-help").href = HELP_PAGES.some((p) => p.key === name) ? `#/help/${name}` : "#/help";
-  const title = name === "task" && /^\d+$/.test(arg || "") ? `${label} #${arg}` : label;
+  const title = name === "task" && /^\d+$/.test(arg || "") ? `${label} #${arg}` : name === "daylog" && arg ? `${label} ${arg}` : label;
   document.title = `${title} · Timeline Desk`;
   const page = h("div", { class: "page", "data-page": name });
   pageEl = page;
@@ -5675,6 +6766,7 @@ async function route(force) {
   loading(`Loading ${title}…`);
   try {
     if (name === "changes") await showChanges(false, force);
+    else if (name === "daylog") await showDayLog(arg);
     else if (name === "coverage") await showCoverage(force);
     else if (name === "releases") await showReleases(force);
     else if (name === "jira") await showJira();
@@ -5700,12 +6792,17 @@ for (const tab of document.querySelectorAll(".tabs a")) {
 
 document.getElementById("refresh").addEventListener("click", async () => {
   cache.statuses.clear();
+  cache.statusesFresh = true;  // this round's stage rows come from Timeline, not the server's recent copy
   cache.planner = null;
   cache.projectTasks.clear();
   cache.workflows = null;
   cache.jiraMine = null;
   cache.jiraSupport = null;
-  await route(true);
+  try {
+    await route(true);
+  } finally {
+    cache.statusesFresh = false;
+  }
   getPlanner().catch(() => {});
 });
 

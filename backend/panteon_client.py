@@ -454,6 +454,26 @@ def extract_task_status(raw_task: Dict[str, Any], issue_id: str) -> Dict[str, An
     }
 
 
+# Every status row get_task_statuses reads (the scheduler's stage checks, the PR check, the report builds, the pages),
+# with when it was read, so a page can show a row read a few minutes ago instead of asking Timeline again
+# (recent_statuses). In memory only; the lookups themselves always ask Timeline.
+_STATUS_STORE: Dict[str, Any] = {}  # issue id -> (time.time() when read, status row)
+_STATUS_STORE_LOCK = threading.Lock()
+
+
+def recent_statuses(issue_ids: List[str], max_age: float, now: Optional[float] = None) -> Dict[str, Dict[str, Any]]:
+    """{issue id: a copy of its status row} for the issues get_task_statuses read within the last `max_age` seconds."""
+    now = time.time() if now is None else now
+    with _STATUS_STORE_LOCK:
+        kept = {str(i): _STATUS_STORE.get(str(i)) for i in issue_ids}
+    return {i: dict(hit[1]) for i, hit in kept.items() if hit and now - hit[0] < max_age}
+
+
+def forget_statuses() -> None:
+    with _STATUS_STORE_LOCK:
+        _STATUS_STORE.clear()
+
+
 def get_task_statuses(
     issue_identifiers: List[str],
     headers: Dict[str, str],
@@ -497,6 +517,11 @@ def get_task_statuses(
     with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(pending) or 1))) as pool:
         for issue_id, status in zip(pending, pool.map(lookup, pending)):
             results[issue_id] = status
+    read_at = time.time()
+    with _STATUS_STORE_LOCK:
+        for issue_id in pending:
+            if not results[issue_id].get("error"):
+                _STATUS_STORE[issue_id] = (read_at, dict(results[issue_id]))
     return [results[i] for i in ordered]
 
 
@@ -1437,6 +1462,73 @@ def _open_planner_db(base_dir: Optional[str], create: bool) -> Optional[sqlite3.
                      "note TEXT, ignored_at TEXT NOT NULL)")
         conn.execute("PRAGMA user_version = 18")
         conn.commit()
+    if conn.execute("PRAGMA user_version").fetchone()[0] < 19:
+        # The Daily Log (daily_log.py): copies of what your work left behind (Claude session stretches, your Timeline
+        # events on tasks that aren't watched, your pull requests), your timesheet as Timeline has it, and your own
+        # corrections (entries, repeating entries, fixes, the day's review). Times are local; slots and entries
+        # keep HH:MM, the copies keep full ISO times.
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS daylog_claude_files (path TEXT PRIMARY KEY, size INTEGER NOT NULL,
+                mtime REAL NOT NULL, session_id TEXT, imported_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS daylog_claude_spans (session_id TEXT NOT NULL, seq INTEGER NOT NULL,
+                started_at TEXT NOT NULL, ended_at TEXT NOT NULL, project TEXT, cwd TEXT, branch TEXT,
+                prompt_ticket TEXT, session_ticket TEXT, prompts INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (session_id, seq));
+            CREATE INDEX IF NOT EXISTS daylog_claude_spans_start ON daylog_claude_spans (started_at);
+            CREATE TABLE IF NOT EXISTS daylog_tasks (issue_number TEXT PRIMARY KEY, task_id INTEGER, title TEXT,
+                checked_at TEXT, last_error TEXT);
+            CREATE TABLE IF NOT EXISTS daylog_tl_events (id INTEGER PRIMARY KEY, issue_number TEXT NOT NULL,
+                occurred_at TEXT NOT NULL, kind TEXT NOT NULL, field_name TEXT, old_value TEXT, new_value TEXT, url TEXT);
+            CREATE INDEX IF NOT EXISTS daylog_tl_events_at ON daylog_tl_events (occurred_at);
+            CREATE TABLE IF NOT EXISTS daylog_prs (repo TEXT NOT NULL, number INTEGER NOT NULL, title TEXT,
+                branch TEXT, created_at TEXT NOT NULL, ticket TEXT, url TEXT, PRIMARY KEY (repo, number));
+            CREATE TABLE IF NOT EXISTS daylog_timesheets (day TEXT PRIMARY KEY, id INTEGER NOT NULL, status TEXT,
+                submitted TEXT, spent_minutes INTEGER, read_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS daylog_slots (id INTEGER PRIMARY KEY, day TEXT NOT NULL, start TEXT NOT NULL,
+                end TEXT NOT NULL, minutes INTEGER NOT NULL, issue_number TEXT, title TEXT, type TEXT,
+                project_code TEXT, support INTEGER NOT NULL DEFAULT 0);
+            CREATE INDEX IF NOT EXISTS daylog_slots_day ON daylog_slots (day);
+            CREATE TABLE IF NOT EXISTS daylog_entries (id INTEGER PRIMARY KEY, day TEXT NOT NULL, kind TEXT NOT NULL,
+                issue_number TEXT, start TEXT NOT NULL, end TEXT NOT NULL, note TEXT, created_at TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS daylog_entries_day ON daylog_entries (day);
+            CREATE TABLE IF NOT EXISTS daylog_recurring (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, issue_number TEXT,
+                start TEXT NOT NULL, end TEXT NOT NULL, note TEXT, from_day TEXT NOT NULL, until_day TEXT,
+                created_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS daylog_fixes (day TEXT NOT NULL, target TEXT NOT NULL, action TEXT NOT NULL,
+                issue_number TEXT, start TEXT, end TEXT, note TEXT, created_at TEXT NOT NULL, PRIMARY KEY (day, target));
+            CREATE TABLE IF NOT EXISTS daylog_days (day TEXT PRIMARY KEY, reviewed_at TEXT, note TEXT);
+            CREATE TABLE IF NOT EXISTS daylog_syncs (source TEXT PRIMARY KEY, synced_at TEXT, error TEXT, detail TEXT);
+            """
+        )
+        conn.execute("PRAGMA user_version = 19")
+        conn.commit()
+    if conn.execute("PRAGMA user_version").fetchone()[0] < 20:
+        # The Daily Log's day sketch: when the laptop was on (from the system journal, kept because the journal is
+        # cleaned up), your remembered rules for work without a ticket, the minutes you hand each ticket in a day's
+        # plan, and a day's own target or day off.
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS daylog_power (start TEXT PRIMARY KEY, end TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS daylog_rules (id INTEGER PRIMARY KEY, field TEXT NOT NULL, value TEXT NOT NULL,
+                target TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE (field, value));
+            CREATE TABLE IF NOT EXISTS daylog_plan (day TEXT NOT NULL, issue_number TEXT NOT NULL,
+                minutes INTEGER NOT NULL, at INTEGER, updated_at TEXT NOT NULL, PRIMARY KEY (day, issue_number));
+            """
+        )
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(daylog_days)")}
+        for column in ("target", "off"):
+            if column not in columns:  # a rerun (user_version set back) must not add them twice
+                conn.execute(f"ALTER TABLE daylog_days ADD COLUMN {column} INTEGER")
+        conn.execute("PRAGMA user_version = 20")
+        conn.commit()
+    if conn.execute("PRAGMA user_version").fetchone()[0] < 21:
+        # The Daily Log plan laid out by hand (dragged slots and lunch): once a day has rows here they are its plan.
+        conn.execute("CREATE TABLE IF NOT EXISTS daylog_plan_slots (day TEXT NOT NULL, seq INTEGER NOT NULL, "
+                     "kind TEXT NOT NULL, issue_number TEXT, start INTEGER NOT NULL, end INTEGER NOT NULL, "
+                     "PRIMARY KEY (day, seq))")
+        conn.execute("PRAGMA user_version = 21")
+        conn.commit()
     return conn
 
 
@@ -1874,6 +1966,21 @@ def _project_stages(task: Dict[str, Any]) -> Dict[str, str]:
         stage = task.get(field)
         out[label] = PROJECT_STAGE_PROGRESS.get(_stage_code(stage.get("id")) if isinstance(stage, dict) else None, "not started")
     return out
+
+
+def fetch_roadmap_tasks(project_id: Any, headers: Dict[str, str]) -> List[Dict[str, Any]]:
+    """
+    The tasks on Timeline's Roadmap for one project, everyone's, as its Roadmap page lists them: open tasks not live
+    yet, each with `issue_number`, `title`, `release` (dd.mm.yyyy, "ASAP" or None), `stage_status`, `deadline`, ...
+    One request (`GET /api/roadmap/tasks?project_id=`, found in Timeline's own /js/roadmap.js; its
+    `POST /api/roadmap/tasks/{id}/move` changes a task, never call it). LookupError when Timeline answers without
+    its data.
+    """
+    url = f"{BASE_URL}/api/roadmap/tasks?project_id={int(project_id)}"
+    body = _api_get(url, headers, context=f" when reading the Roadmap of project {project_id}").json()
+    if not isinstance(body, dict) or body.get("status") != "success":
+        raise LookupError(f"Timeline's Roadmap gave no tasks for project {project_id}.")
+    return list((body.get("data") or {}).get("tasks") or [])
 
 
 def fetch_project_tasks(

@@ -20,6 +20,8 @@ Read database credentials **strictly from the repository root `.env` file** (`.e
 
 **Hard rule:** Never read credentials from subfolder `.env` files (do not read `backoffice/.env`, `superadmin/.env`, `api/.env`, or `cron/.env`). Always use the root `.env`.
 
+**In duell-pos** (the legacy project, which has no root `.env`): the databases are the same ones, so read the root `.env` of the sibling duell-admin checkout (`../duell-admin/.env`) as above. Only when that checkout isn't there, take the same values from duell-pos's `app/config/parameters.yml` (`database_host`, `database_port`, `database_user`, `database_password`, `database_name`). Never copy credentials into task docs, commits or replies.
+
 ```env
 ADMIN_DATABASE=kasse_admin
 CREATE_DATABASE_FOR_CLIENT=true

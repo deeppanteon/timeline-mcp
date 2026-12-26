@@ -1,6 +1,6 @@
 // The text of the Help page (see showHelp in app.js). Plain data, written for people who have never seen the desk.
 // Keep it in step with the code: what a page reads, when it refreshes. The numbers that can be configured
-// (background check intervals) and the workflow steps are read from /api/about, so they cannot go stale.
+// (background check intervals) and the workflow buttons are read from /api/about, so they cannot go stale.
 "use strict";
 
 const HELP = {
@@ -19,13 +19,13 @@ const HELP = {
     ["Release state", "Worked out from the QA and Live stages: before QA, in QA, QA blocked, QA approved or live."],
     ["Deadline flags", "Overdue = the date has passed. Due today. Due in N days = within the next 7 days."],
     ["Support task", "A task from a project's Support list rather than its normal tabs. It gets an amber support tag."],
-    ["Watch", "Tell the desk to copy a task's full history (comments, status changes, commits …) into its database. Workflow signals and the latest activity on the Today page come only from watched tasks. Tasks with a workflow are watched automatically."],
+    ["Watch", "Tell the desk to copy a task's full history (comments, status changes, commits …) into its database. The latest activity on the Today page comes only from watched tasks. A task is watched automatically once its workflow starts."],
     ["Snapshot", "A saved copy of your planner at one moment. The Changes page compares snapshots."],
     ["Heartbeat", "The short background check that runs every few minutes. See Background checks."],
     ["Worktree", "A separate checkout of a repository for one task, so work on a task never disturbs your main checkout. Created as <worktrees folder>/<repo>-<issue>, on a branch named <issue>-<task title>."],
-    ["Workflow", "The fixed route a task follows in the desk: intake, estimate, develop, self-review, release to QA, QA, fix QA findings, release to production, close."],
-    ["Run", "One Claude Code session started by a workflow step, in a terminal, in the task's worktree."],
-    ["Finding", "One point QA raised that needs a fix. The Fix QA step handles one finding per run."],
+    ["Workflow", "A small flowchart per task: Init (task docs) → Estimate (estimate.md) → Re-estimate, Init or Estimate → Start / Continue working (Claude implements the task and waits), and Complete workflow at the end. Its status is read from what exists: docs, the task's branch, its chats."],
+    ["Chat", "One Claude Code session a workflow button opened, in a terminal, in the task's checkout. Continue reopens the last one of that kind."],
+    ["Code repos", "The repos a workflow can work in: the board repos plus other_repos in timeline-desk.json (duell-pos). A task uses one or both; the first holds its docs."],
   ],
 
   pages: [
@@ -37,7 +37,7 @@ const HELP = {
         ["Stage bars and deadlines", "live", "Timeline, one request per ticket. The server answers with what it, any page or the background checks read in the last {status_reuse} minutes, so this is usually instant; when Timeline has to be asked the page draws first and fills them in. Reload asks Timeline for all of them."],
         ["Logged Today", "db", "The Daily Log's view of today (our database and local git): what your Timeline timesheet has of the day's target, your actual work, and earlier days with something to look at. Click the tile to open the Daily Log."],
         ["Upcoming Releases", "cache", "Timeline's Roadmap (its Roadmap page, /roadmap#/<list>) for the projects of timeline-desk.json: every release and its tasks that are not live yet, also your teammates'. One request per project; the server keeps it {roadmap} minutes and the page draws without waiting for it."],
-        ["Workflow and latest activity", "db", "Our database: each ticket's workflow step, and the newest comment, commit and stage change of watched tasks."],
+        ["Workflow and latest activity", "db", "Our database: each ticket's workflow status, and the newest comment, commit and stage change of watched tasks."],
         ["PR status and Create PR", "git", "The PR check with the live list of open PRs from GitHub (draft, CI, review and conflicts of an open PR), in both repositories."],
       ],
       use: [
@@ -62,7 +62,7 @@ const HELP = {
         ["Claude sessions", "db", "Claude Code's session logs (~/.claude/projects). Only the time, folder, git branch and line type of each line are read, plus the ticket numbers in your own prompts; no conversation text is stored. Copied into our database on every sync, because Claude Code deletes its logs after 30 days."],
         ["Commits", "git", "Your non-merge commits on every branch of duell-admin and duell-pos (and any repo in timeline-desk.json), read live from the checkouts. No fetch."],
         ["Your Timeline events", "db", "Your own comments, status and field changes and commit links: from watched tasks, and from every other ticket you touched in the last 7 days (one request per ticket, at most every 30 minutes)."],
-        ["Jira moves, workflow runs, pull requests", "db", "Your Jira board's moves and workflow runs from our database; your pull requests from `gh pr list --author @me` (stored)."],
+        ["Jira moves, workflow runs, pull requests", "db", "Your Jira board's moves and the workflow chats you opened, from our database; your pull requests from `gh pr list --author @me` (stored)."],
         ["Your corrections", "db", "Your Actual work changes, assigned or hidden events, rules, the Plan's minutes, a day's target or day off, what you keep as is, and the day note. Only on this computer."],
       ],
       use: [
@@ -92,7 +92,7 @@ const HELP = {
       use: [
         "Click a card to open the task. The ↗ button next to the title opens it in Timeline.",
         "The PR badge appears for tickets in QA, QA done or live: No PR (red) means the PR their stage needs does not exist yet, Check PR (amber) means it is open but should be merged. Click it for the details and the Create PR button.",
-        "The badge on a card shows the task's workflow (for example + Workflow, or the current step). Click it to open the task page, where its workflow panel is.",
+        "The badge on a card shows the task's workflow (+ Workflow, or its status: Initialized, Estimated, In progress, Completed, and whether a chat waits for you). Click it to open the task on the Workflows page, the only place a workflow is started or used.",
         "Deadline colours: red = overdue, amber = due within 7 days.",
       ],
       refresh: "No automatic refresh while the page is open. The Refresh button fetches the planner and the stage bars from Timeline again.",
@@ -101,25 +101,34 @@ const HELP = {
         "Whoever is missing from the planner entirely gives an error (wrong user id), which is different from a planner with no tasks.",
         "The top bar shows your user id, today's date and how many tasks are in Now.",
       ] },
-    { key: "workflows", title: "Workflows", sources: ["live", "cache", "db"],
-      purpose: "Every task that has a workflow, grouped by what needs you: Needs you, Running, Waiting on QA, Stopped, Done.",
+    { key: "workflows", title: "Workflows", sources: ["live", "cache", "db", "git"],
+      purpose: "Every task that has a workflow, grouped by what needs you (Waiting for you, Claude working, Open, Completed), and the selected task's workflow as a flowchart with everything around it.",
       from: [
-        ["Workflows, steps, runs, decisions, findings", "db", "Our database. Nothing moves without a decision you make."],
-        ["\"New in Timeline\" signals", "db", "Events of the tasks the desk watches, copied into our database by the background checks."],
+        ["Workflows and their chats", "db", "Our database: each task's repos, open or completed, and the Claude chats its buttons opened. Nothing else is stored."],
+        ["Task docs, estimate, progress log", "git", "Read fresh each time from timeline/<issue>/ in every code repo: which docs exist, the points and totals in estimate.md and the newest rows of progress.md's work log."],
+        ["Branches, uncommitted files, commits", "git", "Read fresh each time: the task's <issue>-… branches, where each is checked out, its uncommitted files (git status) and its commits not on origin/<base>. Work done by hand counts the same."],
+        ["What an open chat is doing", "git", "Claude Code's session log on this computer; no Timeline call."],
         ["Stage bars", "live", "Timeline, per task, when the page opens."],
         ["Deadline, period, support chips", "cache", "The same in-memory planner copy as the Planner page."],
-        ["What a terminal run is doing", "git", "Claude Code's session log on this computer; no Timeline call."],
       ],
       use: [
-        "Pick a workflow on the left; its panel opens on the right. The panel is the same as on the task's own page.",
-        "The panel shows only the buttons that are possible right now (see Workflow steps and rules below).",
-        "A \"new in Timeline\" signal means someone commented or changed the task since you last marked it seen. The desk suggests an action; it never runs one by itself.",
+        "Pick a workflow on the left (its track shows which of Init, Estimate, Working and Complete are done); its panel opens on the right. This page is the only place a workflow is shown or used: the + Workflow badges (Planner, Task list) and the Workflow links (Task page header, Jira panel's Status box) all open the task here.",
+        "To start a workflow for any task, type its issue number in the box at the top of the list. A task without a workflow yet appears under New until its first button (Init, Estimate or Start working) creates the workflow.",
+        "The panel's header shows how much of the flow is done (the ring), the status, what an open chat is doing right now, the repos and one big button for the next step.",
+        "Init creates the task's timeline folder with task.md, analysis.md and progress.md. It is done once task.md exists, and optional: a small task can go straight to Start working.",
+        "Estimate writes estimate.md and is done once that file exists. After that only Re-estimate is offered: a new chat that reads the task again for new requirements and comments and recalculates estimate.md.",
+        "Start working (from Init or Estimate) checks out the task's branch, made from origin/<base> when there is none, in each repo the task uses and opens Claude there. It implements the task and stops in the chat: it never commits, runs tests or checks, writes release notes or changes Timeline. Continue working reopens that chat; New chat starts a fresh one, and later steps go there.",
+        "One chat per task: the first button opens it and every later step (Estimate, Re-estimate, Start working) goes into the same chat as a new message, so Claude remembers the earlier steps. A step already sent and not done just reopens the chat (Continue …). If the chat is closed, the desk adds the step in a short background turn and opens the chat in Claude Desktop again; if Desktop has it open, the chat comes to the front and a dialog gives you the step's message to paste (it is copied for you); if a terminal has it open, the button waits until you close it. A chat started in another folder (a worktree) can't be continued in a different one, so work there starts a new chat.",
+        "Complete workflow is the end of the flow: it only marks the workflow complete (docs, branches and chats stay, Timeline is not changed). Reopen undoes it.",
+        "Toggle the repos the task's code is in (duell-admin, duell-pos or both) in the header; the choice is saved with the next button. The one marked docs holds the task docs.",
+        "The pipeline: the main line runs Init → Working → Complete, the optional estimation branch Estimate → Re-estimate sits above it and joins the work. Lines: green = both steps done, moving dashed blue = the next step, grey = not yet. A step whose chat is open glows (amber while Claude works, blue while it waits for you).",
+        "Under it: six numbers (estimate, uncommitted files, commits, progress log entries, chats, age and last activity), an activity feed of everything that happened, newest first and grouped by day (docs saved, chats started and reopened, commits, progress log entries, the workflow started and completed), and a side column with the estimate as bars (manual against AI-assisted), the workspace (each repo's task branch, and whether it runs in the main checkout or a worktree), the branch's commits, the task docs (click one to read it in a dialog) and every chat.",
       ],
-      refresh: "The list re-reads our database every 15 seconds while the page is open. An open workflow panel re-reads every 5 seconds while a run is open. Changes made in Timeline arrive with the background checks.",
-      how: "A step opens an interactive Claude Code session in a terminal in the task's worktree. The desk records the run, the result file Claude writes there and your decisions, each with its time.",
+      refresh: "The list re-reads every 15 seconds while the page is open. An open workflow panel re-reads every 10 seconds while one of its chats is open.",
+      how: "Each chat button opens an interactive Claude Code session with Claude's normal permission prompts and a fixed first message: in the Claude Desktop app's Code tab when \"chats\" is \"desktop\" in timeline-desk.json, else in a terminal. A new Desktop chat is handed over: the desk writes the task's header (issue, Timeline id, title, description, link) to timeline/<issue>/.desk-brief.md, a short first turn without a window (claude -p, allowed only to read) answers with that header, the session id and the step, and claude --desktop --resume then opens it in Desktop, titled like #5186 · <task title>, where you say go. That takes a few seconds; the step shows Opening in Claude Desktop meanwhile, and a failed handover says why. Continue hands the same chat over again. Desktop sessions get no per-chat MCP server or extra folder, so the prompt's command-line fallback fetches the task, and Claude asks before reaching a second repo. Each chat in the Chats list has Copy command (cd <folder> && claude --desktop --resume <session id>) to open it yourself. In a repo whose workspace is \"branch\" (the default) the task runs in the main checkout, one task branch at a time: work on another task is refused while that task's work chat is still open there, and switching branches is refused while the checkout has uncommitted changes. Close the other chat's terminal (Continue brings it back) and commit or stash first.",
       know: [
-        "Runs are normal Claude Code sessions. Claude's own permission prompts in the terminal are the only approvals; the page never approves anything for it.",
-        "If you close the terminal without finishing, the desk notices when no process carries the session any more, and shows the run as ended without a result.",
+        "Chats are normal Claude Code sessions. Claude's own permission prompts in the terminal are the only approvals; the page never approves anything for it.",
+        "A terminal chat counts as open while a process on this computer still carries its session id; close the terminal and it shows as closed. A Desktop chat counts as active while its session log changed in the last 20 minutes (Desktop keeps no session id on a command line); in a shared checkout that also holds back work on another task.",
       ] },
     { key: "changes", title: "Changes", sources: ["db"],
       purpose: "What changed in your planner: tasks that are new, left, moved between periods, or changed deadline or stage.",
@@ -200,11 +209,11 @@ const HELP = {
         "Only tickets you are subscribed to are compared. A closed ticket is not one of them.",
       ] },
     { key: "task", title: "Task", sources: ["live", "db"],
-      purpose: "Look up any task, see its conversation and commits, and run its workflow.",
+      purpose: "Look up any task and see its conversation and commits. Its Workflow link opens the task on the Workflows page.",
       from: [
         ["Task list (My tasks, Archive, Support …)", "live", "Timeline, when the page opens. The browser keeps each tab's list until you press Refresh."],
         ["One task: description, comments, commits", "live", "Timeline, every time you open it. Nothing is saved from this."],
-        ["Workflow panel and Watch buttons", "db", "Our database."],
+        ["Workflow link and Watch buttons", "db", "Our database."],
         ["Pull requests box (your duell-admin and duell-pos tickets in QA or going live)", "git", "The last PR guard report, in the server's memory: duell-admin's qa-release merges and PRs (git fetch, git log, gh pr list), duell-pos's PRs and branches (gh pr list, git ls-remote, no fetch), and each ticket's stage from Timeline."],
         ["Open in Timeline buttons", "db", "Built from the task's board code, which comes from the lists you have loaded."],
       ],
@@ -212,11 +221,11 @@ const HELP = {
         "Choose a project, then a tab (Priority, Archive, Support …). Filter by tag, stage or text.",
         "Tick All tasks to see every open task in the chosen tab, also the ones you are not subscribed to. The tab, tag, stage and text filters still apply; closed tasks and other tabs are not shown.",
         "Type an issue number or paste a Timeline link in the box and press Open task.",
-        "A commit appears in the conversation at the time it was made, between the comments, and again in the Commits box under the workflow.",
+        "A commit appears in the conversation at the time it was made, between the comments, and again in the Commits box.",
         "Field changes (status, group, tab, deadline, title, estimated hours, checklist) appear in the conversation the way Timeline shows them: the old and new value, when and by whom. They come from the same timeline request as the comments.",
         "The copy icon on a comment copies its text.",
-        "The Workflow and Commits boxes are hidden by default; their headers show the workflow's status and the number of commits, and Show / Hide is remembered in this browser for each. The workflow is only loaded once you show it.",
-        "Pull requests (the box on a task, the PR badges on planner cards, the Jira panel's PR tab) checks your own tickets (planner, watchlist, active workflows, Jira board) of duell-admin and duell-pos against their Timeline stage, with one section per repository. In QA needs a PR into qa-release (the QA server); QA approved (live pending) one into production: master in duell-admin, prod-release in duell-pos. A ticket before QA only shows with an open PR or code already on qa-release (amber: Timeline is behind), and a live ticket only when a PR of it is still open; a live ticket without any PR shipped another way, so it is never red. A branch already merged into the branch it should be in counts as done without a PR (GitHub is asked, only when no PR answers). The repository the ticket has no work in is greyed out (Not used here); a ticket in QA with no branch and no PR with its number in either repository is red in both. Which commits are where is on the Coverage page.",
+        "The Commits box is hidden by default; its header shows the number of commits, and Show / Hide is remembered in this browser. The Workflow link in the header shows the task's workflow status (or Start workflow) and opens it on the Workflows page.",
+        "Pull requests (the box on a task, the PR badges on planner cards, the Jira panel's PR tab) checks your own tickets (planner, watchlist, open workflows, Jira board) of duell-admin and duell-pos against their Timeline stage, with one section per repository. In QA needs a PR into qa-release (the QA server); QA approved (live pending) one into production: master in duell-admin, prod-release in duell-pos. A ticket before QA only shows with an open PR or code already on qa-release (amber: Timeline is behind), and a live ticket only when a PR of it is still open; a live ticket without any PR shipped another way, so it is never red. A branch already merged into the branch it should be in counts as done without a PR (GitHub is asked, only when no PR answers). The repository the ticket has no work in is greyed out (Not used here); a ticket in QA with no branch and no PR with its number in either repository is red in both. Which commits are where is on the Coverage page.",
         "Create PR only appears in a repository's section when GitHub already has a branch there with the ticket number in its name (one git ls-remote per repository when the report is built); without one the row stays red and says so. Create PR opens a dialog with the title (QA: or PROD: #id title), the branch and a description drafted from the ticket's earlier PR or the ticket's own commits on the branch (commits of other tickets that came with the branch it was made from, such as v4-release, are left out). You can edit all of it, or have Claude word it (claude -p with every tool off, never any code besides the entity diffs) with one of two buttons. Full task writes the release-note entry for the whole ticket, also the parts released earlier: it sees the task description, the whole conversation and every commit Timeline links to the ticket in both repositories, plus this PR's own. Unreleased only describes just this PR's commits and sees the task text only as background. The dialog lists every commit of the ticket and marks it In this PR, Released (already on qa-release or production for a QA PR, on production for a PROD PR, also as a cherry-pick) or Not released (with the branch it is on: a commit made on another branch, such as a shared translation branch, is not released by this PR), so each button shows how many commits it writes from. When the PR's branch is already fully in the target, the dialog warns that a PR from it would be empty. Both also get the mapping of the changed entity files (shared/src/Entity in duell-admin, src/ClientBundle/Entity and src/AdminBundle/Entity in duell-pos), each with the table its ORM\\Table declares, for the SQL. The dialog also compares the branch with its base: new or changed variables in .env.dist are added to the description with empty values to fill in, and changed Doctrine entities (Client or Admin DB) get SQL statements written by Claude, since the team does not write migrations. Whatever could not be covered is said in the dialog: an entity diff too large for Claude, a SQL line that is not a whole statement, or an entity whose table no statement names. A PROD PR's draft also carries over the Before release notes (SQL, environment variables) of the ticket's QA PRs, leaving out QA PRs that already went to production with an earlier PROD PR, and says which entity changes those notes have no SQL for. The PR is only created when you confirm, and it gets the label the team uses: QA for a PR into qa-release, PROD into master or prod-release (the repository's existing label, shown in the dialog; the desk never creates one, and when a repository lacks it the PR is created without it and a message says so). The branch must already be on GitHub: the desk never pushes.",
       ],
       refresh: "No automatic refresh. Open the task again, or press Refresh, to fetch it again. The Pull requests box uses the last PR guard report, rebuilt in the background when it is over 30 minutes old.",
@@ -243,17 +252,17 @@ const HELP = {
   setup: [
     ["Credentials", "A Timeline bearer token or cookie in the .env file next to the code (PANTEON_BEARER_TOKEN or PANTEON_COOKIE). A 401/403 means it is missing or has expired: sign in to Timeline again and update it."],
     ["Your user id", "Taken from --user-id, then PANTEON_USER_ID, then from your login token."],
-    ["Repos and boards", "timeline-desk.json lists each Timeline board with its repository, base branch and worktrees folder, plus your name (\"me\") and, for the Coverage page, the git emails that count as you (\"git_authors\"). It is read again on every request, so edits apply at once. Without it the Work page and the Start buttons are empty."],
+    ["Repos and boards", "timeline-desk.json lists each Timeline board with its repository, base branch and worktrees folder, the other code repos a workflow can use (\"other_repos\", e.g. duell-pos with base v4-release), your name (\"me\") and, for the Coverage page, the git emails that count as you (\"git_authors\"). It is read again on every request, so edits apply at once. Without it the workflow buttons have nowhere to open Claude."],
     ["Repository checkouts", "DUELL_ADMIN_DIR (or --repo-dir) points to the duell-admin checkout used by the PR guard, Create PR and Coverage; DUELL_POS_DIR (or --pos-dir) to the duell-pos checkout they also read (default ../duell-pos)."],
     ["Address and service", "http://timeline.localhost:8765. It runs as the systemd user service timeline-desk: scripts/dashboard-service.sh install | restart | status | uninstall. After changing Python code, restart it. Page files (web/) apply on reload."],
   ],
 
   safety: [
     "Listens on 127.0.0.1 only; requests for any other host name are refused (blocks DNS rebinding). There is no CORS.",
-    "Every action that changes something (start a run, decide, snapshot, watch, remove a worktree, rebuild the PR guard, create a PR) needs a special header a web page from another site cannot send.",
+    "Every action that changes something (a workflow button, snapshot, watch, rebuild the PR guard, create a PR) needs a special header a web page from another site cannot send.",
     "The page loads no outside fonts or scripts and sends no referrer. Text from Timeline is always inserted as plain text, never as HTML.",
-    "Claude sessions are told never to push, open pull requests or merge, and the desk starts them with the normal permission prompts (no bypass flags).",
-    "Worktree removal never uses force. Credentials are never written to the request log, which keeps only the time, path, status and duration of each call.",
+    "Claude sessions are told never to commit, push, open pull requests, merge or change Timeline, and the desk starts them with the normal permission prompts (no bypass flags).",
+    "Switching a checkout to a task's branch never forces: it is refused while the checkout has uncommitted changes. Credentials are never written to the request log, which keeps only the time, path, status and duration of each call.",
     "Generated task files (timeline/) and the database can contain customer data and are kept out of git.",
   ],
 
@@ -265,7 +274,6 @@ const HELP = {
     ["Task not found", "Timeline does not know that issue number, or you typed a list link instead of a task link."],
     ["No Open in Timeline button on a task", "The button needs the task's board code. It is learned from the Planner and the lists you have opened. Open the Task page's list first."],
     ["No PR badges or Pull requests box", "The PR guard is built in the background (about 10 seconds) when a page with badges opens and the last one is over 30 minutes old, and covers only your tickets in QA or going live. Make sure the duell-admin checkout exists and its origin is right."],
-    ["Work is empty", "No repos are set up in timeline-desk.json, or no workflow has made a worktree yet."],
     ["Timeline seems slow or rate limited", "The desk spaces its calls out and logs each one in logs/timeline-requests-<date>.jsonl; count the lines to see how many calls it made."],
   ],
 };

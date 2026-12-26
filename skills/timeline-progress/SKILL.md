@@ -1,6 +1,6 @@
 ---
 name: timeline-progress
-description: "Drive and track work on an existing Duell Admin timeline task, in every phase — initial development, fixes after a QA release, and bug fixes after a production release. Decides the next step, dispatches the actual work to the right specialist skill, appends phase-tagged entries to timeline/{task-id}/progress.md, and keeps task.md status and analysis.md current. Also reports read-only status: progress so far, acceptance criteria coverage, DB status, remaining work, blockers, and release readiness. Use for continuing work on a task, logging what was done, asking what is left, or checking whether a task is ready to ship."
+description: "Drive and track work on an existing Duell timeline task, in duell-admin (the new project), duell-pos (the legacy project) or both, in every phase — initial development, fixes after a QA release, and bug fixes after a production release. Decides the next step, dispatches the actual work to the right specialist skill, appends phase-tagged entries to timeline/{task-id}/progress.md, and keeps task.md status and analysis.md current. Also reports read-only status: progress so far, acceptance criteria coverage, DB status, remaining work, blockers, and release readiness. Use for continuing work on a task, logging what was done, asking what is left, or checking whether a task is ready to ship."
 argument-hint: <work|status> <task-id>
 ---
 
@@ -39,14 +39,21 @@ Ask for a task ID when missing.
 timeline/{task-id}/task.md
 timeline/{task-id}/analysis.md
 timeline/{task-id}/progress.md
+timeline/{task-id}/estimate.md       # only if it exists
 timeline/{task-id}/release-note.md   # only if it exists
 ```
 
-If `timeline/{task-id}/analysis.md` does not exist, intake has not run (no folder, or only a fetched `task.md`). Stop and say:
+If `timeline/{task-id}/analysis.md` does not exist, intake has not run (no folder, or only a fetched `task.md`). Intake is optional — a small task can go straight to work — so carry on **from `task.md` alone**:
 
-```text
-No intake for task {task-id} yet. Run timeline-intake {task-id} first.
-```
+- No `task.md` either: fetch the task with the timeline MCP's `get_task_conversation` (it writes `timeline/{task-id}/task.md`); without the MCP, ask for the task's description.
+- In work mode, take the steps from `task.md`'s description and conversation instead of an implementation order. Create `progress.md` with the skeleton `timeline-intake` uses when it is missing (never overwrite one), and log as usual. Don't create `analysis.md`; that is intake's.
+- In status mode, report coverage against `task.md` and the work log, and say that no analysis exists.
+
+## Repositories
+
+A task's code is in **duell-admin** (the new project: Symfony 8, PHP 8.5), **duell-pos** (the legacy project: Symfony 2.8, PHP 5.6) or **both**; they are sibling checkouts (`../duell-pos` from duell-admin, `../duell-admin` from duell-pos). Work in the repos the user, or the Timeline desk's prompt, names; else the ones `analysis.md`'s `**Repositories:**` line names; else the checkout you are in (duell-admin has `backoffice/` and `shared/`; duell-pos has `app/console` and `src/*Bundle/`). With both, log the repo in front of each changed file (`duell-pos: src/ClientBundle/...`).
+
+Stay on the branch each checkout is on (the desk checked the task's branch out); never create, switch or reset branches yourself.
 
 Determine the current phase from the `## Releases` table in `progress.md`: no releases yet -> `dev`; last release target `qa` -> `qa-fix`; last release target `prod` or `hotfix` -> `prod-fix`.
 
@@ -56,13 +63,15 @@ A task can reach QA or production without `timeline-release` (released through t
 
 ### 1. Pick the next step
 
-Take it from `analysis.md`'s Recommended Implementation Order, minus what `progress.md` already records, unless the user named a specific step. In `qa-fix` / `prod-fix` phase the step comes from the reported defect instead — the implementation order is already spent.
+Take it from `analysis.md`'s Recommended Implementation Order (or, without `analysis.md`, from `task.md`), minus what `progress.md` already records, unless the user named a specific step. In `qa-fix` / `prod-fix` phase the step comes from the reported defect instead — the implementation order is already spent.
 
 State the chosen step in one line before starting.
 
 ### 2. Dispatch the work
 
-This skill does bookkeeping and routing, not implementation technique. Hand the actual edit to the skill that owns it:
+This skill does bookkeeping and routing, not implementation technique.
+
+**duell-admin work:** hand the actual edit to the skill that owns it:
 
 | Work | Skill |
 |------|-------|
@@ -79,6 +88,15 @@ This skill does bookkeeping and routing, not implementation technique. Hand the 
 | Branch, commit, push, PR | `ship-task` |
 
 Small, self-contained changes that no specialist covers can be made directly. Do not restate a specialist's checklist here — invoke it.
+
+**duell-pos work:** the specialist skills above are written for duell-admin (its layout, PHP 8.5, Symfony 8, its migrations); don't hand duell-pos changes to them, except `db-access` (the databases are shared). Make the change directly and follow duell-pos's own `CLAUDE.md` / `AGENTS.md`:
+
+- `php5.6` for every PHP and console command, never bare `php`, and only PHP 5.6 syntax (no scalar type hints, return types, `??`, `<=>`, anonymous classes or other PHP 7+ features).
+- Match the surrounding Symfony 2.8 code: controllers in `src/*Bundle/Controller/`, Doctrine annotations on the entities in `src/{ClientBundle,AdminBundle}/Entity/`, Twig in `src/*Bundle/Resources/views/`, AngularJS in `src/{PosBundle,AdminBundle}/Resources/public/js/`, translations in `app/Resources/translations/messages.{en,no}.xliff`.
+- A schema change has no migration: record the SQL that `php5.6 app/console doctrine:schema:update --dump-sql --em=client` (or `--em=admin`) gives under `## Changes Made`, because it is applied to every tenant by hand. Never run the schema update without `--dump-sql`.
+- Use the old asset tooling only (`assets:install`, `assetic:dump`, the bundle's gulp file); never add npm packages or modern build tools.
+
+**Both repos:** make each part in its own repo by that repo's rules, and keep shared contracts (payload shapes, tables, columns) identical on both sides.
 
 ### 3. Log it
 
@@ -114,13 +132,13 @@ Never set `Ready for QA` or `Ready for Prod` while acceptance coverage is partia
 
 Run the smallest reliable validation set for the touched surface and record the result in the work-log row or `## Changes Made`:
 
-- `php8.5 -l` on touched PHP files
-- Twig lint on touched templates
-- JS build for touched entries
-- FOS route dump + rebuild when exposed routes changed
+- duell-admin: `php8.5 -l` on touched PHP files, Twig lint on touched templates, the JS build for touched entries, FOS route dump + rebuild when exposed routes changed
+- duell-pos: `php5.6 -l` on touched PHP files, `php5.6 app/console lint:twig` on touched templates
 - XML parse for touched XLIFF files
 
-If validation could not run, say exactly why and treat the work as unverified.
+**When the user — or the Timeline desk's work prompt — says not to run checks, skip this step entirely** and record `validation: not run (by request)`: the user tests and validates the work themselves. The work then counts as unverified, so don't advance Status past `In Progress`.
+
+If validation could not run for another reason, say exactly why and treat the work as unverified.
 
 ### Work Output
 
@@ -150,9 +168,9 @@ Derive:
 
 - Status and title from `task.md`.
 - Acceptance criteria coverage from explicit `progress.md` evidence.
-- DB status from `analysis.md` expectations cross-checked against `progress.md`. A migration file existing in `cron/migrations/` is not evidence it ran — confirm against the live DB with `db-access` and report per-tenant status, since tenants migrate at different times.
+- DB status from `analysis.md` expectations cross-checked against `progress.md`. A migration file existing in duell-admin's `cron/migrations/` (or schema SQL recorded for duell-pos) is not evidence it ran — confirm against the live DB with `db-access` and report per-tenant status, since tenants migrate at different times.
 - Work done from the work log; remaining work from implementation order minus logged entries.
-- Time estimate from `analysis.md`; consumed time only from explicit time entries.
+- Time estimate from `estimate.md` (or an older one in `analysis.md`'s Time Analysis); consumed time only from explicit time entries.
 - Blockers from `progress.md`, risk factors from `analysis.md`, open questions from `task.md`.
 - Release history from the `## Releases` table.
 - Validation evidence: PHP syntax, Twig lint, JS build, route dump, manual QA, AJAX checks.
@@ -215,4 +233,5 @@ Include only the sections that have content, except STATUS, RELEASE READINESS, a
 - In status mode, do not edit files.
 - Do not write `release-note.md` or `qa-plan.md`; that is `timeline-release`.
 - Do not run destructive git commands, and keep unrelated dirty worktree changes out of the report unless they affect the task.
+- Do not commit, push, create or switch branches unless the user asks for it in this conversation (committing is `ship-task`'s job, and only on request).
 - Do not assert schema facts read from entity files as if they came from the database.

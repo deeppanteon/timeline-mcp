@@ -14,7 +14,7 @@ Sources (all of them yours):
 - git: your non-merge commits on every branch of the configured checkouts (read live, never fetched).
 - Timeline: your own events (comments, status, fields, commit links) on watched tasks (`task_events`) and on every
   other ticket you touched in the last TIMELINE_TASK_DAYS days (`daylog_tl_events`).
-- The desk: Jira board moves (`jira_events`), workflow runs (`workflow_runs`), your pull requests (`gh`, `daylog_prs`).
+- The desk: Jira board moves (`jira_events`), workflow chats (`workflow_sessions`), your pull requests (`gh`, `daylog_prs`).
 - Timeline's timesheet: GET /api/timesheets?fromDate&toDate (one row per day) and GET /api/timesheets/{id} (its
   slots: from, to, task, type), copied into `daylog_timesheets` / `daylog_slots`. Read only.
 - Your corrections, all local: entries (a ticket, an activity or "not work" over a stretch of time), assigned or
@@ -980,15 +980,15 @@ def collect(start: dt.date, end: dt.date, config: Dict[str, Any], base_dir: Opti
                                     "end": None, "ticket": str(issue), "how": "Jira card", "repo": None,
                                     "what": f"Jira card · {old or 'added'} → {new}", "housekeeping": True})
             workflow_sessions = {}
-            for run_id, issue, step, session, started in conn.execute(
-                    "SELECT id, issue_number, step, session_id, started_at FROM workflow_runs").fetchall():
+            for chat_id, issue, kind, session, started in conn.execute(
+                    "SELECT id, issue_number, kind, session_id, started_at FROM workflow_sessions").fetchall():
                 if session:
                     workflow_sessions[session] = str(issue)
                 at = local_time(started)
                 if at and start <= at.date() <= end:
-                    signals.append({"key": f"wf:{run_id}", "src": "workflow", "day": at.date(), "start": _minute(at),
+                    signals.append({"key": f"wf:{chat_id}", "src": "workflow", "day": at.date(), "start": _minute(at),
                                     "end": None, "ticket": str(issue), "how": "workflow run", "repo": None,
-                                    "what": f"Workflow run started · {step.replace('_', ' ')}", "housekeeping": True})
+                                    "what": f"Workflow chat started · {kind}", "housekeeping": True})
             known = branch_tickets(dirs, runner) | {str(s["ticket"]) for s in signals if s.get("ticket")}
             for table in ("watchlist", "jira_cards", "daylog_tasks", "daylog_slots", "daylog_prs", "task_events", "daylog_tl_events"):
                 column = "ticket" if table == "daylog_prs" else "issue_number"

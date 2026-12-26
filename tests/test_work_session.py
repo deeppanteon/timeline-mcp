@@ -77,6 +77,33 @@ def test_load_config_defaults(tmp_path):
         ws.load_config(str(cfg))
 
 
+def test_other_repos_join_the_code_repos(tmp_path):
+    cfg = tmp_path / "c.json"
+    cfg.write_text(json.dumps({"repos": {"15033": {"name": "duell-admin", "path": "../a"}},
+                               "other_repos": [{"name": "duell-pos", "path": "../p", "base": "v4-release"},
+                                               {"name": "duell-admin", "path": "../elsewhere"}]}))
+    config = ws.load_config(str(cfg))
+    assert list(config["code_repos"]) == ["duell-admin", "duell-pos"]  # a board repo wins over a same-named other one
+    assert config["code_repos"]["duell-admin"]["path"] == os.path.normpath(str(tmp_path / "../a"))
+    pos = ws.code_repo(config, "duell-pos")
+    assert pos["base"] == "v4-release" and pos["workspace"] == "branch" and "id" not in pos
+    assert list(config["repos"]) == ["15033"]  # boards are unchanged: duell-pos has none of its own
+    with pytest.raises(ValueError):
+        ws.code_repo(config, "nope")
+    for bad in ([{"name": "x"}], [{"path": "../p", "workspace": "folder"}]):
+        cfg.write_text(json.dumps({"other_repos": bad}))
+        with pytest.raises(ws.WorkSessionError):
+            ws.load_config(str(cfg))
+
+
+def test_workspace_for_finds_the_repo_by_name(setup):
+    cfg = setup["config"]
+    result = ws.workspace_for(cfg, "duell-admin", "5001", "New report")
+    assert result["branch"] == "5001-new-report" and result["repo"] == "duell-admin"
+    with pytest.raises(ValueError):
+        ws.workspace_for(cfg, "duell-pos", "5001", "x")
+
+
 def test_worktree_created_then_reused(setup):
     cfg = setup["config"]
     result = ws.worktree_for(cfg, "15033", "5001", "New report")
@@ -169,7 +196,7 @@ def client(setup, monkeypatch, tmp_path):
 
 
 def test_work_endpoints(client, setup):
-    assert client.get("/api/work/config").json() == {"boards": {"15033": "duell-admin"}, "projects": []}
+    assert client.get("/api/work/config").json() == {"boards": {"15033": "duell-admin"}, "code_repos": ["duell-admin"], "projects": []}
     assert client.post("/api/work/start", json={"issue": "5001", "code": "15033"}).status_code in (404, 405)  # gone
 
 

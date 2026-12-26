@@ -9,8 +9,18 @@
       "worktrees": "../duell-admin-worktrees"
     }
   },
+  "other_repos": [
+    {
+      "name": "duell-pos",
+      "path": "../duell-pos",
+      "base": "v4-release",
+      "workspace": "branch",
+      "worktrees": "../duell-pos-worktrees"
+    }
+  ],
   "claude": "~/.local/bin/claude",
   "terminal": "gnome-terminal",
+  "chats": "desktop",
   "me": "Your Name As Timeline Shows It",
   "git_authors": ["you@example.com"],
   "daily_log": {

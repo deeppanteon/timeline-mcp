@@ -1212,9 +1212,9 @@ function modalDialog({ title, text, ok = "OK", danger = false, field = null }) {
 const confirmDialog = (options) => modalDialog(options);
 const askDialog = ({ label, placeholder, required, ...options }) => modalDialog({ ...options, field: { label, placeholder, required } });
 
-// The workflow badge on a board card, task row or worktree: where the task's
-// workflow stands (from /api/workflows), linking to the task page, which is
-// the only place a step is run or decided.
+// The workflow badge on a board card or task row: where the task's workflow
+// stands (from /api/workflows), linking to the Workflows page, the only place
+// a workflow is started, run or completed.
 async function getWorkflows(force) {
   if (!cache.workflows || force) {
     const r = await api("/api/workflows").catch(() => ({ workflows: [] }));
@@ -1223,14 +1223,26 @@ async function getWorkflows(force) {
   return cache.workflows;
 }
 
+// The board a link knows for a task, handed to the Workflows page (it finds the board itself otherwise).
+const flowCodes = new Map();
+const workflowHref = (issue, code) => { if (code) flowCodes.set(String(issue), String(code)); return `#/workflows/${issue}`; };
+
 function workflowLink(issue, code, boards) {
   const flow = cache.workflows && cache.workflows.get(String(issue));
   if (!flow && (!code || !boards[String(code)])) return null;
   return h("a", {
     class: `start wf-${flow ? flow.status.code : "none"}`,
-    href: `#/task/${issue}`,
-    title: flow ? `Workflow: ${flow.status.label}` : `No workflow yet · ${boards[String(code)]}`,
+    href: workflowHref(issue, code),
+    title: flow ? `Workflow: ${flow.status.label}` : `No workflow yet · ${boards[String(code)]}. Opens the Workflows page.`,
   }, flow ? flow.status.short : "+ Workflow");
+}
+
+// A plain link to a task's workflow on the Workflows page (Task page, Jira panel): its status, or Start workflow.
+function workflowNav(issue, code) {
+  const flow = cache.workflows && cache.workflows.get(String(issue));
+  return h("a", { class: `wf-nav ${flow ? flow.status.code : "none"}`, href: workflowHref(issue, code),
+    title: "Open this task on the Workflows page" },
+  flow ? `Workflow: ${flow.status.label}` : "Start workflow", " →");
 }
 
 // ---- my tasks (project list) ----------------------------------------------
@@ -1594,6 +1606,7 @@ async function showTask(issue, force) {
   const planned = cache.planner && Object.values(cache.planner.periods).flatMap((p) => p.tasks)
     .find((t) => String(t.issue_number) === String(task.issue_id));
   const link = planned && planned.url;
+  const flowSlot = h("span", { class: "flow-slot" });  // filled with the Workflows page link below
   const head = h("section", { class: "task-head" },
     h("div", { class: "head-info" },
     h("div", { class: "title-line" },
@@ -1601,6 +1614,7 @@ async function showTask(issue, force) {
       // The ↗ sits inside the title so it follows its last word instead of wrapping onto a line of its own.
       h("h2", {}, task.title || "(no title)", openInTimeline(task.issue_id, link || task.url))),
     h("div", { class: "facts" },
+      flowSlot,
       jiraBoard ? h("span", { class: "jira-head", title: "Status on your Jira board. The pencil moves the card or adds the task to the board." },
         jiraCard ? null : h("span", { class: "chip" }, "Not on Jira board"),
         jiraStatusCell({ issue_number: task.issue_id })) : null,
@@ -1644,28 +1658,12 @@ async function showTask(issue, force) {
     .sort((x, y) => x.at - y.at || x.order - y.order || (x.id || 0) - (y.id || 0)).map((x) => x.el);
   const listed = [...cache.projectTasks.values()].flatMap((d) => d.groups.flatMap((g) => g.tasks))
     .find((t) => String(t.issue_number) === String(task.issue_id));
-  const flow = h("section", { class: "wf", "aria-label": "Workflow" }, h("p", { class: "note" }, "Loading the workflow…"));
-  // The workflow folds away (hidden by default, remembered per browser) and loads only once shown: without
-  // a workflow the desk asks Timeline for a suggested first step. Folded, the header shows its status badge.
-  const flowIssue = String(task.issue_id);
-  const flowBadge = h("span", { class: "fold-badge" });
-  const drawBadge = () => {
-    const w = cache.workflows && cache.workflows.get(flowIssue);
-    put(flowBadge, h("span", { class: `pill ${w ? w.status.code : "none"}` }, w ? w.status.label : "Not started"));
-  };
-  const fold = foldBox("task.workflow", "Workflow", flowBadge, flow);
-  let flowLoaded = false;
-  const showFlow = () => {
-    if (!fold.open || flowLoaded) return;
-    flowLoaded = true;
-    loadWorkflow(flow, flowIssue, (planned && planned.code) || (listed && listed.code) || null);
-  };
-  fold.addEventListener("toggle", () => { if (fold.open) showFlow(); else drawBadge(); });
-  getWorkflows().then(() => { if (fold.isConnected) drawBadge(); });
+  // The workflow lives on the Workflows page only: the header links there (see flowSlot above).
+  const flowCode = (planned && planned.code) || (listed && listed.code) || null;
+  getWorkflows().then(() => { if (flowSlot.isConnected) put(flowSlot, workflowNav(task.issue_id, flowCode)); });
   put(view,
     head,
     guardBox(task.issue_id, task.title),
-    fold,
     foldBox("task.commits", "Commits", h("span", { class: "pill" }, commits.length),
       h("div", { class: "fold-body" }, commits.length ? h("ul", { class: "commit-list" }, commits.map(commitRow))
         : h("p", { class: "note" }, "No commits linked to this task."))),
@@ -1675,7 +1673,6 @@ async function showTask(issue, force) {
     h("h3", { class: "task-section" }, `Conversation (${task.comments.length})`),
     conversation.length ? h("ol", { class: "comments" }, conversation) : h("p", { class: "note" }, "No comments yet."));
   trackGuard();
-  showFlow();
 }
 
 // A box on the Task page that folds away: hidden by default, Show / Hide remembered per browser under `pref`.
@@ -1720,19 +1717,12 @@ function commitRow(c) {
 }
 
 // ---- task workflow ---------------------------------------------------------
-// The flow, its status and history come from /api/workflow/<id> (workflow.py),
-// including which buttons apply now: the page shows them and asks for the
-// reasons, the server decides. Only Run and Continue open Claude, in a
-// terminal; every decision is saved with its time.
-const flowState = { token: 0, timer: null, open: new Set(), resetting: false };
-
-const EVENT_LABEL = {
-  start: "Started", run: "Ran", resume: "Continued", approve: "Approved", reject: "Rejected", abandon: "Abandoned",
-  skip: "Skipped", finish: "Finished", back_to_develop: "Back to Develop", qa_issues: "QA found issues",
-  qa_passed: "QA approved", close: "Closed", stop: "Stopped", reopen: "Reopened",
-  ack: "Marked Timeline changes as seen", finding: "Finding", finding_added: "Added finding", prod_fix: "Started a prod fix",
-  reset: "Reset",
-};
+// Four buttons in no fixed order (workflow.py): Init, Estimate, Start / Continue
+// working and Close. Each chat button opens Claude in a terminal; the status
+// comes from what exists (task docs, the task's branches, the chats), read by
+// /api/workflow/<id>, which also says which buttons apply now. The page shows
+// exactly those; the server refuses anything else.
+const flowRepos = new Map();  // issue → repo names ticked here, sent with the next button
 
 function when(iso) {
   if (!iso) return "";
@@ -1749,8 +1739,14 @@ function flowPost(issue, path, body) {
   });
 }
 
+function rememberFlow(issue, v) {
+  if (!cache.workflows) return;  // keep the badges elsewhere in step
+  if (v.workflow) cache.workflows.set(issue, { issue, code: v.workflow.code, title: v.title, state: v.workflow.state, status: v.status });
+  else cache.workflows.delete(issue);
+}
+
 async function loadWorkflow(el, issue, code) {
-  const token = el._wfToken = (el._wfToken || 0) + 1;  // per panel: the Workflows tab shows several at once
+  const token = el._wfToken = (el._wfToken || 0) + 1;  // per panel
   clearTimeout(el._wfTimer);
   let v;
   try {
@@ -1759,23 +1755,20 @@ async function loadWorkflow(el, issue, code) {
     put(el, h("p", { class: "error", role: "alert" }, `Workflow: ${error.message}`));
     return;
   }
-  if (token !== el._wfToken || !el.isConnected) return;
-  code = code || v.code || null;  // the desk finds the board itself when the page didn't know it
-  renderWorkflow(el, v, code);
-  if (cache.workflows) {  // keep the badges elsewhere in step
-    if (v.workflow) cache.workflows.set(issue, { issue, code: v.workflow.code, step: v.workflow.step, status: v.status });
-    else cache.workflows.delete(issue);
-  }
-  // While a terminal is open on a run, look again every 5 s: its status line follows Claude's session.
-  if (v.runs.some((r) => r.status === "running")) {
-    el._wfTimer = setTimeout(() => { if (el.isConnected) loadWorkflow(el, issue, code); }, 5000);
-  }
+  if (token !== el._wfToken || !el.isConnected) return null;
+  showWorkflowView(el, v, code || v.code || null);
+  return v;
 }
 
-function stepper(steps) {
-  return h("ol", { class: "wf-steps" }, steps.filter((s) => !s.hidden).map((s) => h("li", { class: `wf-step ${s.state}`, title: `${s.title}: ${s.state}` },
-    h("span", { class: "dot", "aria-hidden": "true" }), s.title,
-    s.optional ? h("small", {}, " optional") : null)));
+// Draws a view and, while one of its chats is open, reads it again every 10 s: the chat line follows Claude's session.
+function showWorkflowView(el, v, code) {
+  clearTimeout(el._wfTimer);
+  renderWorkflow(el, v, code);
+  rememberFlow(v.issue, v);
+  if (v.chats.some((c) => c.open || c.preparing)) {
+    const wait = v.chats.some((c) => c.preparing) ? 3000 : 10000;  // a Desktop handover takes a few seconds
+    el._wfTimer = setTimeout(() => { if (el.isConnected) loadWorkflow(el, v.issue, code); }, wait);
+  }
 }
 
 function factList(rows) {
@@ -1792,369 +1785,604 @@ function agoSeconds(seconds) {
   return `${Math.round(seconds / 3600)} h ago`;
 }
 
-// What the run's terminal is doing right now, from Claude's session log (workflow.terminal_activity).
-function activityLine(run) {
-  const a = run.activity;
-  if (!a || run.decision || run.ended_at) return null;
-  return h("div", { class: `wf-activity ${a.state}`, role: "status" },
-    h("span", { class: "dot", "aria-hidden": "true" }),
-    h("strong", {}, a.label),
-    a.detail ? h("span", { class: "text" }, a.detail) : null,
-    a.idle !== null && a.idle !== undefined ? h("small", {}, `last activity ${agoSeconds(a.idle)}`) : null);
+// ---- the workflow panel ------------------------------------------------------
+// One task's workflow (workflow.py `workflow_view`): a header with the overall
+// state and the next step, the flowchart of stations (Init → Estimate →
+// Re-estimate, Init / Estimate → work, work → Complete), a row of numbers, and
+// below them one activity feed beside the estimate, the working tree, the
+// commits, the task docs and the chats. Node states and buttons come from the
+// server (`v.flow`, built from the same `actions` every POST is checked
+// against); the page only lays them out.
+const SVG_NS = "http://www.w3.org/2000/svg";
+function svgEl(tag, attrs, ...children) {
+  const el = document.createElementNS(SVG_NS, tag);
+  for (const [k, val] of Object.entries(attrs || {})) if (val !== null && val !== undefined) el.setAttribute(k, val);
+  for (const c of children.flat()) if (c) el.append(c);
+  return el;
+}
+const FLOW_ICONS = {
+  init: ["M3 7.5A2.5 2.5 0 0 1 5.5 5h3.6l2 2h7.4A2.5 2.5 0 0 1 21 9.5v8a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5z", "M12 10.5v5.5M9.25 13.25h5.5"],
+  estimate: ["M12 21a8 8 0 1 0 0-16 8 8 0 0 0 0 16z", "M12 9v4.2l2.6 1.8", "M9.5 2.5h5"],
+  reestimate: ["M19.5 12.5a7.5 7.5 0 1 1-2.3-6", "M19.8 3.8v4.5h-4.5", "M12 9v3.6l2.2 1.5"],
+  work: ["M8.5 7.5 4 12l4.5 4.5", "M15.5 7.5 20 12l-4.5 4.5", "M13.4 4.8l-2.8 14.4"],
+  end: ["M5.5 21V3.8", "M5.5 4.5h12l-2.4 4.25 2.4 4.25h-12"],
+  done: ["M5 12.5l4.2 4.2L19 7"],
+  file: ["M7 3h7l5 5v11a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z", "M14 3v5h5"],
+  chat: ["M4 5.5A1.5 1.5 0 0 1 5.5 4h13A1.5 1.5 0 0 1 20 5.5v9a1.5 1.5 0 0 1-1.5 1.5H9l-5 4z"],
+  commit: ["M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z", "M3 12h6M15 12h6"],
+  log: ["M9 6h11M9 12h11M9 18h11", "M4.5 6h.01M4.5 12h.01M4.5 18h.01"],
+  play: ["M8 5v14l11-7z"],
+  folder: ["M3 7.5A2.5 2.5 0 0 1 5.5 5h3.6l2 2h7.4A2.5 2.5 0 0 1 21 9.5v8a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5z"],
+  branch: ["M6 3v12", "M18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6z", "M6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6z", "M18 9a9 9 0 0 1-9 9"],
+};
+function wfIcon(name, size = 18) {
+  return svgEl("svg", { class: "wf-icon", viewBox: "0 0 24 24", width: size, height: size, fill: "none", stroke: "currentColor",
+    "stroke-width": "1.9", "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true" },
+  (FLOW_ICONS[name] || []).map((d) => svgEl("path", { d })));
 }
 
-function resultBlock(run) {
-  const r = run.result;
-  if (!r) {
-    return h("p", { class: "note" }, run.status === "running"
-      ? `Claude is working in the terminal. It reports back in ${run.result_file}; this page checks every 5 seconds.`
-      : `No result in ${run.result_file}.${run.exit_code !== null && run.exit_code !== undefined ? ` Claude exited with code ${run.exit_code}.` : ""}`);
+const FLOW_NODES = [
+  { key: "init", title: "Init", what: "Creates the task's timeline folder: task.md, analysis.md and progress.md. No branch, no code." },
+  { key: "estimate", title: "Estimate", what: "Sizes the work from the docs and the code, and writes estimate.md." },
+  { key: "reestimate", title: "Re-estimate", what: "Reads the task again for new requirements and comments, then recalculates estimate.md." },
+  { key: "work", title: "Working", what: "Checks out the task's branch and implements the task in one chat. Stops when the code is written: no commit, checks or release." },
+  { key: "end", title: "Complete", what: "Ends the workflow. Nothing changes in Timeline; docs, branches and chats stay." },
+];
+const FLOW_EDGES = [["init", "estimate"], ["init", "work"], ["estimate", "reestimate"], ["estimate", "work"], ["reestimate", "work"], ["work", "end"]];
+const FLOW_STATE_TEXT = { done: "Done", running: "Claude working", waiting: "Waiting for you", started: "In progress",
+  ready: "Available", locked: "After Estimate", off: "Workflow complete" };
+let flowArrowIds = 0;
+
+const hoursOf = (text) => { const m = /([\d.]+)\s*h\b/.exec(text || ""); return m ? parseFloat(m[1]) : null; };
+
+function flowComplete(n) {
+  return ["done", "started"].includes(n.state) || (n.key === "reestimate" && Boolean(n.chat));
+}
+
+function flowStateText(n) {
+  if (n.state === "ready" && n.actions.some((a) => a.primary && !a.blocked)) return "Next step";
+  if (n.state === "locked" && n.key === "end") return "Starts with the first button";
+  return FLOW_STATE_TEXT[n.state] || n.state;
+}
+
+// What one station says under its title, in a line or two.
+function stationMeta(n, v) {
+  if (n.key === "init") {
+    return h("span", { class: "wfs-files" }, n.files.map((f) => h("span", { class: `wfs-file${f.present ? " ok" : ""}`, title: f.present ? `${f.name} · ${when(f.modified)}` : `${f.name}: not yet` },
+      f.present ? "✓ " : "", f.name.replace(".md", ""))));
   }
-  return h("div", { class: "wf-result" },
-    r.error ? h("p", { class: "error" }, r.error) : null,
-    r.summary ? markdown(r.summary) : null,
-    factList([
-      ["Questions", r.questions],
-      ["Files", r.files],
-      ["Commits", r.commits],
-      ["Left after this", r.remaining !== undefined ? String(r.remaining) : null],
-    ]));
-}
-
-function conversation(issue, run) {
-  const box = h("div", { class: "wf-convo" }, h("p", { class: "note" }, "Loading…"));
-  const details = h("details", { class: "wf-more" }, h("summary", {}, "Conversation"), box);
-  const key = `convo-${run.id}`;
-  const load = async () => {
-    try {
-      const t = await api(`/api/workflow/${encodeURIComponent(issue)}/runs/${run.id}/transcript`);
-      if (!t.found) { put(box, h("p", { class: "note" }, `No session log for ${t.session_id} yet. Claude Code writes it once the session starts.`)); return; }
-      put(box,
-        t.truncated ? h("p", { class: "note" }, "Showing the latest part only.") : null,
-        t.items.length ? t.items.map((i) => h("div", { class: `msg ${i.who}` },
-          h("span", { class: "who" }, { you: "You", claude: "Claude" }[i.who] || "Tool"),
-          i.who === "claude" ? markdown(i.text) : h("div", { class: "text" }, i.text))) : h("p", { class: "note" }, "Nothing said yet."));
-    } catch (error) {
-      put(box, h("p", { class: "error" }, error.message));
-    }
-  };
-  details.addEventListener("toggle", () => {
-    if (details.open) { flowState.open.add(key); load(); } else flowState.open.delete(key);
-  });
-  if (flowState.open.has(key)) { details.open = true; load(); }
-  return details;
-}
-
-// The open run has its own card above; this lists the others, and counts only those.
-function previousRuns(issue, v, open) {
-  const others = v.runs.filter((r) => r !== open);
-  return h("details", { class: "wf-section", open: others.length && !open ? true : null },
-    h("summary", {}, `${open ? "Earlier runs" : "Runs"} (${others.length})`),
-    others.length ? others.map((r) => runCard(issue, r, false)) : h("p", { class: "note" }, open ? "No earlier runs." : "No runs yet."));
-}
-
-function runCard(issue, run, open) {
-  return h("article", { class: `wf-run ${open ? "open" : ""}` },
-    h("div", { class: "wf-run-head" },
-      h("strong", {}, `Run ${run.id} · ${run.step_title}`),
-      h("span", { class: `pill ${run.status}` }, run.status_label),
-      run.finding_id ? h("span", { class: "note" }, `F${run.finding_id}`) : null,
-      h("small", {}, `${when(run.started_at)}${run.ended_at ? ` – ${when(run.ended_at)}` : ""}`)),
-    activityLine(run),
-    resultBlock(run),
-    run.note ? h("p", { class: "note" }, `Your note: ${run.note}`) : null,
-    h("details", { class: "wf-more" }, h("summary", {}, "Prompt and session"),
-      factList([["Session", run.session_id], ["Folder", run.cwd], ["Result file", run.result_file]]),
-      h("pre", { class: "md-code" }, run.prompt)),
-    conversation(issue, run));
-}
-
-// Actions whose confirm button is red: they throw away a run or stop the flow.
-const DANGER_ACTIONS = new Set(["reject", "abandon", "stop"]);
-
-async function act(el, issue, code, action, v) {
-  const open = v.runs.find((r) => !r.decision);
-  if (action.kind === "reset") {  // opens the form below the buttons
-    flowState.resetting = flowState.resetting === issue ? false : issue;
-    renderWorkflow(el, v, code);
-    return;
+  if (n.key === "estimate") {
+    const e = v.estimate;
+    if (!e) return h("span", {}, "estimate.md not yet");
+    return h("span", {}, h("strong", {}, e.total || "estimate.md"), e.ai ? ` · AI ${e.ai.split("(")[0].trim()}` : "");
   }
-  let note = "";
-  if (action.kind === "approve") {
-    const step = v.steps.find((s) => s.key === v.workflow.step);
-    if (!await confirmDialog({ title: `Approve run ${open.id} of ${step.title}?`, text: `You confirm: ${step.approve}`, ok: "Approve" })) return;
-  } else if (action.needs_note) {
-    note = await askDialog({ title: `${action.label}?`, text: action.help, label: "Why? (saved in the history)",
-      ok: action.label, danger: DANGER_ACTIONS.has(action.kind), required: "Add a reason, so the history says why." });
-    if (note === null) return;
-  } else if (["run", "resume", "ack"].includes(action.kind)) {
-    // no extra question: the step card above (or the Timeline box) is what this acts on
-  } else if (!await confirmDialog({ title: `${action.label}?`, text: action.help, ok: action.label, danger: DANGER_ACTIONS.has(action.kind) })) return;
-  try {
-    const runs = ["run", "explain_blocker"].includes(action.kind);
-    const path = runs ? "run" : action.kind === "resume" ? "resume" : "decide";
-    const body = action.kind === "run" ? {}
-      : action.kind === "explain_blocker" ? { side: "unblock" }
-      : action.kind === "resume" ? { run_id: open.id }
-      : { kind: action.kind, run_id: open ? open.id : null, note };
-    const r = await flowPost(issue, path, body);
-    if (runs) toast(`Claude opened in a terminal for run ${r.started.run_id}.${r.note ? ` ${r.note}` : ""}`, Boolean(r.note));
-    else if (action.kind === "resume") toast("Claude reopened in a terminal.");
-  } catch (error) {
-    toast(error.message, true);
+  if (n.key === "reestimate") {
+    if (n.state === "locked") return h("span", {}, "Once estimate.md exists");
+    return h("span", {}, n.chat ? `Last ${when(n.chat.started_at)}` : "For new requirements");
   }
-  await loadWorkflow(el, issue, code);
+  if (n.key === "work") {
+    const facts = v.code_facts.filter((f) => f.branch);
+    if (!facts.length) return h("span", {}, `New ${v.issue}-… branch`);
+    const read = facts.filter((f) => f.dirty !== null && f.dirty !== undefined);
+    const ahead = facts.reduce((sum, f) => sum + (f.ahead || 0), 0);
+    return h("span", {}, [read.length ? plural(read.reduce((sum, f) => sum + f.dirty, 0), "change") : "not checked out", plural(ahead, "commit")].join(" · "));
+  }
+  if (n.key === "end") {
+    const w = v.workflow;
+    return h("span", {}, w && w.closed_at ? `Completed ${when(w.closed_at)}` : "Ends the workflow");
+  }
+  return null;
 }
 
-// Reset: erase the task's workflow and its timeline/<id>/ folder, after you type the task number.
-function resetForm(el, issue, code, v) {
-  if (flowState.resetting !== issue || !v.actions.some((a) => a.kind === "reset") || !v.reset_preview) return null;
-  const p = v.reset_preview;
-  const files = p.folders.flatMap((f) => f.files.map((name) => `${f.path}/${name}`));
-  const typed = h("input", { type: "text", inputmode: "numeric", placeholder: issue, "aria-label": `Type ${issue} to confirm`, maxlength: "8" });
-  const go = h("button", { type: "button", class: "btn danger" }, "Erase and reset");
-  const cancel = h("button", { type: "button", class: "btn ghost" }, "Cancel");
-  const open = v.runs.find((r) => !r.decision);
-  cancel.addEventListener("click", () => { flowState.resetting = false; renderWorkflow(el, v, code); });
-  go.addEventListener("click", async () => {
-    if (typed.value.trim().replace(/^#/, "") !== issue) { toast(`Type ${issue} to confirm.`, true); typed.focus(); return; }
-    go.disabled = true;
-    try {
-      const r = await flowPost(issue, "reset", { confirm: typed.value, code });
-      flowState.resetting = false;
-      toast(`#${issue} reset: ${r.removed.runs} run(s), ${r.removed.findings} finding(s) and ${r.removed.files} file(s) erased.`);
-    } catch (error) {
-      toast(error.message, true);
-      go.disabled = false;
-      return;
-    }
-    await loadWorkflow(el, issue, code);
-  });
-  return h("div", { class: "wf-card wf-reset" },
-    h("h4", {}, `Reset #${issue}: erase everything`),
-    h("p", {}, "This deletes, and it can't be undone:"),
-    h("ul", {},
-      h("li", {}, `The workflow's status, ${p.runs} run(s) with their results and conversations, every decision, ${p.findings} QA finding(s) and all approval requests.`),
-      h("li", {}, files.length ? `${files.length} file(s) in ${p.folders.map((f) => f.path).join(" and ")}:` : "No files in the task's timeline folder."),
-      files.length ? h("details", { class: "wf-more" }, h("summary", {}, "Show the files"), h("pre", { class: "md-code" }, files.join("\n"))) : null),
-    h("p", { class: "note" }, `Kept: the worktree ${p.worktree || ""} and its branch ${p.branch || ""} (remove them with git worktree remove), and the copied Timeline history.`,
-      open ? ` Run ${open.id} is open: a run on this page is stopped first; a terminal run must be closed before you reset.` : ""),
-    h("div", { class: "wf-actions" }, h("label", { class: "note" }, `Type ${issue} to confirm `, typed), go, cancel));
-}
-
-function actionBar(el, issue, code, v) {
-  if (!v.actions.length) return null;
-  return h("div", { class: "wf-actions" }, v.actions.map((a) => {
-    const primary = ["run", "approve", "close", "reopen"].includes(a.kind) || a.suggested;
+function station(el, v, code, spec) {
+  const n = v.flow[spec.key];
+  const next = n.state === "ready" && n.actions.some((a) => a.primary && !a.blocked);
+  const buttons = n.actions.map((a) => {
     const button = h("button", {
       type: "button",
-      class: `btn${primary ? "" : " ghost"}${a.kind === "stop" ? " far" : ""}${a.suggested ? " suggested" : ""}`,
-      title: a.blocked || (a.suggested ? `Suggested by a Timeline change. ${a.help}` : a.help),
+      class: `btn small${a.primary ? "" : " ghost"}`,
+      title: a.blocked || a.help,
       disabled: a.blocked ? true : null,
     }, a.label);
     button.addEventListener("click", async () => {
       button.disabled = true;
-      await act(el, issue, code, a, v);
+      await act(el, v, code, a);
+      button.disabled = false;
     });
     return button;
-  }), v.actions.find((a) => a.blocked) ? h("p", { class: "warn-text" }, v.actions.find((a) => a.blocked).blocked) : null);
-}
-
-function stepCard(v) {
-  const step = v.steps.find((s) => s.key === v.workflow.step);
-  if (v.workflow.state !== "active") return null;
-  return h("div", { class: "wf-card" },
-    h("h4", {}, `Now: ${step.title}`, step.repeat ? h("small", {}, " · one item per run, repeat until done") : null),
-    step.about ? h("p", {}, step.about) : null,
-    step.run ? factList([
-      ["Skills", step.skills],
-      ["Reads", step.reads],
-      ["Writes", step.writes],
-      ["Won't", step.wont],
-      ["Runs in", `A terminal, in ${v.workflow.worktree || "the task's worktree"}, with Claude's normal permission prompts`],
-      ["You approve", step.approve],
-    ]) : null,
-    v.prompt_note ? h("p", { class: "note" }, v.prompt_note) : null,
-    v.prompt_preview ? h("details", { class: "wf-more" }, h("summary", {}, "Exact prompt"),
-      h("p", { class: "note" }, "<run> becomes the run number."), h("pre", { class: "md-code" }, v.prompt_preview)) : null);
-}
-
-function docsList(issue, code, v) {
-  if (!v.docs.length) return h("p", { class: "note" }, `No task docs yet in ${v.repo || "the repo"}'s timeline/${issue}/.`);
-  const shown = h("div", { class: "wf-doc" });
-  return h("div", {},
-    h("ul", { class: "wf-docs" }, v.docs.map((d) => h("li", {},
-      h("button", {
-        type: "button", class: "linkish",
-        onclick: async () => {
-          put(shown, h("p", { class: "note" }, `Loading ${d.name}…`));
-          try {
-            const doc = await api(`/api/workflow/${encodeURIComponent(issue)}/doc/${encodeURIComponent(d.name)}${code ? `?code=${encodeURIComponent(code)}` : ""}`);
-            const copy = h("button", { type: "button", class: "btn ghost small" }, "Copy");
-            copy.addEventListener("click", async () => {
-              try { await navigator.clipboard.writeText(doc.text); toast(`Copied ${doc.name}.`); }
-              catch { toast("Couldn't copy — clipboard not available.", true); }
-            });
-            put(shown, h("div", { class: "wf-doc-head" }, h("strong", {}, doc.name), h("small", {}, `changed ${when(doc.modified)}`), copy),
-              /\.md$/.test(doc.name) ? markdown(doc.text) : h("pre", { class: "md-code" }, doc.text));
-          } catch (error) {
-            put(shown, h("p", { class: "error" }, error.message));
-          }
-        },
-      }, d.name),
-      h("small", {}, ` ${when(d.modified)}`)))),
-    shown);
-}
-
-function startForm(el, issue, code, v) {
-  if (!v.startable) return h("p", { class: "note" }, v.start_note);
-  const select = h("select", { "aria-label": "Start at" }, v.steps.filter((s) => s.key !== "close" && !s.hidden)
-    .map((s) => h("option", { value: s.key, selected: s.key === v.proposal.step ? true : null }, s.title)));
-  const button = h("button", { type: "button", class: "btn" }, "Start workflow");
-  button.addEventListener("click", async () => {
-    const step = v.steps.find((s) => s.key === select.value);
-    const first = v.steps.indexOf(step) === 0;
-    if (!await confirmDialog({ title: `Start a workflow for #${issue} at ${step.title}?`, ok: "Start workflow",
-      text: `The desk makes or reuses the task's worktree in ${v.repo}.${first ? "" : ` Steps before ${step.title} are recorded as skipped.`}` })) return;
-    button.disabled = true;
-    try {
-      const r = await flowPost(issue, "start", { code: v.code, step: select.value });
-      if (r.note) toast(r.note, true);
-    } catch (error) {
-      toast(error.message, true);
-    }
-    await loadWorkflow(el, issue, code);
   });
-  return h("div", { class: "wf-card" },
-    h("h4", {}, "Start a workflow"),
-    h("p", {}, `Suggested start: ${v.steps.find((s) => s.key === v.proposal.step).title}. `, h("span", { class: "note" }, v.proposal.reason)),
-    v.timeline_error ? h("p", { class: "warn-text" }, `Couldn't read Timeline's stages: ${v.timeline_error}`) : null,
-    h("div", { class: "wf-actions" }, h("label", { class: "note" }, "Start at ", select), button),
-    h("p", { class: "note" }, `Nothing runs until you click Run on a step. Every run and decision is kept in the history below.`));
+  return h("div", { class: `wfs ${n.state}${next ? " next" : ""}`, "data-node": spec.key, style: `grid-area: ${spec.key}`, title: spec.what },
+    h("div", { class: "wfs-dot" }, wfIcon(n.state === "done" ? "done" : spec.key, 18),
+      ["running", "waiting"].includes(n.state) ? h("span", { class: "wfs-halo", "aria-hidden": "true" }) : null),
+    h("div", { class: "wfs-head" },
+      h("div", { class: "wfs-title" }, spec.title),
+      h("div", { class: "wfs-state" }, flowStateText(n))),
+    h("div", { class: "wfs-meta" }, stationMeta(n, v)),
+    stationChat(n.chat),
+    buttons.length ? h("div", { class: "wfs-actions" }, buttons) : null);
 }
 
-// QA findings (phase 3): each QA comment (or a point you add) with your
-// verdict. Only Bug findings get fixed, one per run; Questions get a drafted reply.
-const FINDING_BUTTON = { bug: "Bug", question: "Question", not_bug: "Not a bug", wont_fix: "Won't fix", new: "Undecided" };
+// Where a chat is now: the app that has it open, else where the desk opened it.
+const inDesktop = (c) => c.held_by === "desktop" || (c.app === "desktop" && c.held_by !== "terminal");
 
-function findingsBox(el, issue, code, v) {
-  const inQa = v.workflow && ["qa", "qa_fix"].includes(v.workflow.step) && v.workflow.state === "active";
-  if (!v.findings.length && !inQa) return null;
-  const after = () => loadWorkflow(el, issue, code);
-  const post = async (path, body, okText) => {
-    try { await flowPost(issue, path, body); if (okText) toast(okText); } catch (error) { toast(error.message, true); }
-    await after();
+// A step's chat in one line: being prepared for or active in Claude Desktop, open in a terminal, or a failed handover.
+function stationChat(c) {
+  if (!c) return null;
+  if (c.preparing) return h("div", { class: "wfs-chat" }, h("span", { class: "wf-live-dot", "aria-hidden": "true" }), "Opening in Claude Desktop…");
+  if (c.error) return h("div", { class: "wfs-chat bad", title: c.error }, "Handover to Desktop failed");
+  if (!c.open) return null;
+  return h("div", { class: "wfs-chat" }, h("span", { class: "wf-live-dot", "aria-hidden": "true" }),
+    inDesktop(c) ? (c.held_by === "desktop" ? "Open in Claude Desktop" : "Active in Claude Desktop") : "Open in a terminal");
+}
+
+// The lines between the steps, as in a CI pipeline graph: out of a box's right side, through the gap after its
+// column (turning with rounded corners), into the next box's left side. Drawn in an SVG behind the boxes, again
+// whenever the size changes; under 900 px the boxes stack and the SVG is hidden.
+function drawFlowEdges(box, v) {
+  const svg = box.querySelector("svg.wf-edges");
+  const grid = box.querySelector(".wf-stations");
+  if (!svg || !grid || !box.isConnected) return;
+  const stacked = box.clientWidth < 900;
+  box.classList.toggle("stacked", stacked);
+  while (svg.lastChild && svg.lastChild.nodeName !== "defs") svg.lastChild.remove();
+  if (stacked) return;
+  const origin = box.getBoundingClientRect();
+  svg.setAttribute("width", box.clientWidth);
+  svg.setAttribute("height", box.clientHeight);
+  const gap = parseFloat(getComputedStyle(grid).columnGap) || 40;
+  const rect = (key) => {
+    const r = box.querySelector(`[data-node="${key}"]`).getBoundingClientRect();
+    return { l: r.left - origin.left, r: r.right - origin.left, y: r.top - origin.top + r.height / 2 };
   };
-  const rows = v.findings.map((f) => {
-    const classify = f.classify.map((target) => {
-      const b = h("button", { type: "button", class: "btn ghost small" }, FINDING_BUTTON[target] || target);
-      b.addEventListener("click", async () => {
-        let note = "";
-        if (["question", "not_bug", "wont_fix"].includes(target) || f.status === "fixed") {
-          note = await askDialog({ title: `F${f.id} → ${FINDING_BUTTON[target]}`, label: "Why? (saved in the history)",
-            ok: `Mark as ${FINDING_BUTTON[target]}`, required: "Add a reason, so the history says why." });
-          if (note === null) return;
-        }
-        b.disabled = true;
-        await post(`findings/${f.id}`, { status: target, note });
+  const edges = FLOW_EDGES.map(([from, to]) => {
+    const s = rect(from), t = rect(to);
+    const x0 = s.r, x3 = t.l - 7, sy = s.y, ty = t.y;
+    let d;
+    if (Math.abs(ty - sy) < 2) d = `M ${x0} ${sy} L ${x3} ${ty}`;
+    else {
+      const xm = x0 + gap / 2, dir = ty > sy ? 1 : -1, rr = Math.min(12, Math.abs(ty - sy) / 2, gap / 2 - 2);
+      d = `M ${x0} ${sy} L ${xm - rr} ${sy} Q ${xm} ${sy} ${xm} ${sy + dir * rr} L ${xm} ${ty - dir * rr} Q ${xm} ${ty} ${xm + rr} ${ty} L ${x3} ${ty}`;
+    }
+    const a = v.flow[from], b = v.flow[to];
+    const cls = flowComplete(a) && flowComplete(b) ? "done"
+      : flowComplete(a) && ["ready", "running", "waiting"].includes(b.state) ? "next" : "idle";
+    return { d, cls, x0, sy };
+  });
+  // Idle lines first, so a done or next line that shares a stretch is drawn on top of it.
+  const rank = { idle: 0, next: 1, done: 2 };
+  for (const e of edges.sort((a, b) => rank[a.cls] - rank[b.cls])) {
+    svg.append(svgEl("path", { d: e.d, class: `edge ${e.cls}`, "marker-end": `url(#${svg.dataset.arrows}-${e.cls})` }));
+    svg.append(svgEl("circle", { cx: e.x0, cy: e.sy, r: 3.5, class: `port ${e.cls}` }));
+  }
+}
+
+function flowChart(el, v, code) {
+  const id = `wf-arrow-${++flowArrowIds}`;
+  const svg = svgEl("svg", { class: "wf-edges", "aria-hidden": "true" },
+    svgEl("defs", {}, ["done", "next", "idle"].map((cls) => svgEl("marker", { id: `${id}-${cls}`, viewBox: "0 0 10 10", refX: "4", refY: "5",
+      markerWidth: "7", markerHeight: "7", orient: "auto-start-reverse" }, svgEl("path", { d: "M 0 1 L 9 5 L 0 9 z", class: `tip ${cls}` })))));
+  svg.dataset.arrows = id;
+  const box = h("div", { class: "wf-flow" }, svg,
+    h("div", { class: "wf-stations" },
+      h("div", { class: "wf-lane", style: "grid-area: lane" }, h("strong", {}, "Estimation"), h("span", {}, "optional · before or during the work")),
+      h("div", { class: "wf-trunk-label", style: "grid-area: trunk" }, "or straight to work"),
+      FLOW_NODES.map((spec) => station(el, v, code, spec))));
+  if (el._wfResize) el._wfResize.disconnect();
+  el._wfResize = new ResizeObserver(() => {
+    drawFlowEdges(box, v);
+    const panel = el.querySelector(".wfp");
+    if (panel) panel.classList.toggle("narrow", panel.clientWidth < 980);
+  });
+  el._wfResize.observe(box);
+  requestAnimationFrame(() => drawFlowEdges(box, v));
+  return box;
+}
+
+// ---- the header: how far it is, what's happening, and the next step ----------------
+function progressRing(v) {
+  const f = v.flow;
+  if (v.workflow && v.workflow.state === "closed") {
+    return h("div", { class: "wf-ring complete", title: "The workflow is complete" },
+      h("div", { class: "wf-ring-in" }, wfIcon("done", 26), h("small", {}, "complete")));
+  }
+  const parts = [f.init, f.estimate.state === "done" || f.reestimate.chat ? { state: "done" } : f.estimate, f.work, f.end];
+  const color = (n) => (n.state === "done" ? "var(--done)" : n.state === "started" || n.state === "running" ? "var(--progress)"
+    : n.state === "waiting" ? "var(--accent)" : "var(--line)");
+  const stops = parts.map((n, i) => `${color(n)} ${i * 25 + 1.5}% ${i * 25 + 23.5}%, transparent ${i * 25 + 23.5}% ${(i + 1) * 25 + 1.5}%`).join(", ");
+  const done = parts.filter((n) => n.state === "done").length + parts.filter((n) => n.state === "started").length * 0.5;
+  return h("div", { class: "wf-ring", style: `background: conic-gradient(from -90deg, ${stops})`, title: "Init · Estimate · Working · Complete" },
+    h("div", { class: "wf-ring-in" }, h("strong", {}, `${Math.round((done / 4) * 100)}%`), h("small", {}, "done")));
+}
+
+function nextAction(v) {
+  const usable = v.actions.filter((a) => !a.blocked && !["work_new", "close"].includes(a.kind));
+  return usable.find((a) => a.primary) || usable.find((a) => a.kind === "work") || usable[0] || null;
+}
+
+function heroLine(v) {
+  const preparing = v.chats.find((c) => c.preparing);
+  if (preparing) {
+    return h("p", { class: "wf-hero-line live" }, h("span", { class: "wf-live-dot", "aria-hidden": "true" }),
+      h("strong", {}, `Sending ${preparing.title} to the task's chat`), " — it opens in Claude Desktop in a few seconds. Say go there to start.");
+  }
+  const failed = v.chats.find((c) => c.error);
+  if (failed) return h("p", { class: "wf-hero-line warn" }, `The task's chat couldn't be handed to Claude Desktop (${failed.title}): ${failed.error}`);
+  const open = v.history.find((c) => c.open && c.activity);
+  if (open) {
+    const a = open.activity;
+    return h("p", { class: `wf-hero-line live ${a.state}` }, h("span", { class: "wf-live-dot", "aria-hidden": "true" }),
+      h("strong", {}, `${open.title} chat${inDesktop(open) ? " in Claude Desktop" : ""} · ${a.label}`),
+      a.detail ? ` — ${inDesktop(open) ? a.detail.replace("in the terminal", "in Claude Desktop") : a.detail}` : "",
+      a.idle !== null && a.idle !== undefined ? h("small", {}, ` · ${agoSeconds(a.idle)}`) : null);
+  }
+  const next = nextAction(v);
+  const blocked = v.actions.find((a) => a.blocked && a.blocked !== OPEN_CHAT_TEXT);
+  if (blocked) return h("p", { class: "wf-hero-line warn" }, blocked.blocked);
+  return h("p", { class: "wf-hero-line" }, v.workflow && v.workflow.state === "closed" ? "This workflow is complete. Reopen it to carry on."
+    : next ? [`Next: `, h("strong", {}, next.label), ` — ${next.help}`] : "Nothing to do here right now.");
+}
+const OPEN_CHAT_TEXT = "This chat is still open in a terminal: carry on there, or close that terminal first.";
+
+// Which repos the task's code is in: toggles, saved with the next button. Only shown when there is a choice.
+function repoToggles(issue, v) {
+  const available = v.repos.available;
+  const ticked = new Set(flowRepos.get(issue) || v.repos.chosen);
+  if (available.length < 2) return h("div", { class: "wf-repo-toggles" }, available.map((n) => h("span", { class: "wf-repo-toggle on static" }, n)));
+  return h("div", { class: "wf-repo-toggles", role: "group", "aria-label": "The task's code is in" },
+    available.map((name) => {
+      const b = h("button", { type: "button", class: `wf-repo-toggle${ticked.has(name) ? " on" : ""}`, "aria-pressed": ticked.has(name) ? "true" : "false",
+        title: v.repos.saved ? "Saved with the next button you press" : "Suggested; saved with the first button you press" },
+      wfIcon("branch", 13), name, name === v.repos.home ? h("small", {}, "docs") : null);
+      b.addEventListener("click", () => {
+        if (ticked.has(name)) ticked.delete(name); else ticked.add(name);
+        b.classList.toggle("on", ticked.has(name));
+        b.setAttribute("aria-pressed", ticked.has(name) ? "true" : "false");
+        flowRepos.set(issue, available.filter((n) => ticked.has(n)));
       });
       return b;
-    });
-    const fix = f.can_fix ? h("button", { type: "button", class: "btn small" }, "Fix this") : null;
-    if (fix) fix.addEventListener("click", async () => { fix.disabled = true; await post("run", { finding_id: f.id }, `Claude opened in a terminal for F${f.id}.`); });
-    const reply = f.can_reply ? h("button", { type: "button", class: "btn small" }, "Draft a reply") : null;
-    if (reply) reply.addEventListener("click", async () => { reply.disabled = true; await post("run", { side: "qa_reply", finding_id: f.id }, `Claude opened in a terminal to draft a reply for F${f.id}.`); });
-    const body = plainText(f.body);
-    return h("li", { class: `finding ${f.status}` },
-      h("div", { class: "finding-head" },
-        h("strong", {}, `F${f.id}`),
-        h("span", { class: `pill ${f.status === "fixed" ? "done" : f.status === "bug" ? "needs_you" : f.status === "new" ? "attention" : "none"}` }, f.status_label),
-        h("span", { class: "note" }, [f.author, f.posted_at && f.posted_at.replace("T", " ").slice(0, 16), f.event_id && `comment ${f.event_id}`,
-          `QA round ${f.qa_round + 1}`, f.run_id && `fixed in run ${f.run_id}`].filter(Boolean).join(" · "))),
-      f.label ? h("p", {}, f.label) : null,
-      body ? h("details", { class: "wf-more" }, h("summary", {}, body.length > 140 ? `${body.slice(0, 140)}…` : body), richText(f.body)) : null,
-      f.note ? h("p", { class: "note" }, `Your note: ${f.note}`) : null,
-      h("div", { class: "wf-actions" }, fix, reply, classify));
-  });
-  let add = null;
-  if (inQa) {
-    const input = h("input", { type: "text", placeholder: "Totals row is misaligned on the PDF", "aria-label": "New finding", maxlength: "300" });
-    const button = h("button", { type: "button", class: "btn ghost small" }, "Add finding");
-    button.addEventListener("click", async () => {
-      if (!input.value.trim()) { toast("Describe the finding in a few words.", true); return; }
-      button.disabled = true;
-      await post("findings", { label: input.value });
-    });
-    add = h("div", { class: "wf-actions" }, input, button);
+    }));
+}
+
+function hero(el, v, code) {
+  const w = v.workflow;
+  const next = nextAction(v);
+  let cta = null;
+  if (next) {
+    cta = h("button", { type: "button", class: "btn wf-cta", title: next.help }, wfIcon(next.kind === "reopen" ? "play" : CTA_ICON[next.kind] || "play", 16), next.label);
+    cta.addEventListener("click", async () => { cta.disabled = true; await act(el, v, code, next); cta.disabled = false; });
   }
-  const open = v.findings.filter((f) => f.status === "new" || f.status === "bug").length;
-  return h("div", { class: "wf-card wf-findings" },
-    h("h4", {}, `QA findings (${v.findings.length})`, open ? h("small", {}, ` · ${open} to decide or fix`) : null),
-    v.findings.length ? h("ul", {}, rows) : h("p", { class: "note" }, "No QA comments yet. They appear here as Timeline syncs (every few minutes)."),
-    add);
+  return h("header", { class: "wf-hero" },
+    progressRing(v),
+    h("div", { class: "wf-hero-main" },
+      h("div", { class: "wf-hero-top" },
+        h("h3", {}, v.status.label),
+        h("span", { class: "note" }, w ? `started ${when(w.started_at)} · ${ago(w.started_at)}` : "No workflow yet: the first button starts it"),
+        h("span", { class: "wf-app-badge", title: "Set \"chats\" in timeline-desk.json: desktop or terminal" },
+          v.chats_in === "desktop" ? "chats open in Claude Desktop" : "chats open in a terminal")),
+      heroLine(v),
+      repoToggles(v.issue, v)),
+    cta ? h("div", { class: "wf-hero-cta" }, cta, h("small", {}, "next step")) : null);
+}
+const CTA_ICON = { init: "init", estimate: "estimate", reestimate: "reestimate", work: "work", work_new: "work", close: "end" };
+
+// ---- numbers ---------------------------------------------------------------------
+function kpis(v) {
+  const e = v.estimate;
+  const branchFacts = v.code_facts.filter((f) => f.branch);
+  const read = branchFacts.filter((f) => f.dirty !== null && f.dirty !== undefined);  // checked out: its working tree is on disk
+  const dirty = read.reduce((sum, f) => sum + f.dirty, 0);
+  const ahead = branchFacts.reduce((sum, f) => sum + (f.ahead || 0), 0);
+  const p = v.progress;
+  const open = v.history.filter((c) => c.open).length;
+  const w = v.workflow;
+  const days = w ? Math.max(0, Math.round((Date.now() - new Date(w.started_at).getTime()) / 86400000)) : null;
+  const latest = [...v.history.map((c) => c.last_opened_at), ...v.docs.map((d) => d.modified),
+    ...v.code_facts.flatMap((f) => f.commits.map((c) => c.at))].filter(Boolean).sort().pop();
+  const tile = (kind, label, value, sub) => h("div", { class: `wf-kpi ${kind}` },
+    h("span", { class: "wf-kpi-label" }, label), h("strong", {}, value), h("small", {}, sub));
+  return h("div", { class: "wf-kpis" },
+    tile("estimate", "Estimate", e && hoursOf(e.total) !== null ? `${hoursOf(e.total)}h` : "–",
+      e ? (e.ai ? `AI-assisted ${hoursOf(e.ai) !== null ? `${hoursOf(e.ai)}h` : e.ai}` : "manual") : "not estimated"),
+    tile("changes", "Uncommitted", read.length ? String(dirty) : "–",
+      read.length ? `files in ${plural(read.length, "repo")}` : branchFacts.length ? "branch not checked out" : "no task branch"),
+    tile("commits", "Commits", branchFacts.length ? String(ahead) : "–", branchFacts.length ? `not on ${branchFacts.map((f) => f.base).join(" / ")}` : "no task branch"),
+    tile("progress", "Progress log", p ? String(p.count) : "–", p && p.rows[0] ? `last ${p.rows[0].date}` : "no progress.md"),
+    tile("chats", "Chats", String(v.history.length), open ? `${open} open now` : "none open"),
+    tile("age", "Age", days === null ? "–" : `${days}d`, latest ? `last activity ${ago(latest)}` : "no activity yet"));
 }
 
-// What changed in Timeline since you last marked it seen (phase 2 signals).
-function timelineBox(v) {
-  const hints = [];
-  if (!v.watched) hints.push("This task isn't on the watchlist, so Timeline changes aren't followed. Start the workflow again or watch it on the Task tab.");
-  if (!v.me) hints.push('Set "me" in timeline-desk.json to your Timeline name, so your own comments aren\'t counted.');
-  if (!v.signals.length && !v.blocked && !hints.length) return null;
-  return h("div", { class: `wf-signals${v.signals.some((s) => s.level !== "info") ? " loud" : ""}` },
-    h("h4", {}, v.signals.length ? `New in Timeline (${v.signals.length})` : "Timeline"),
-    v.blocked ? h("p", { class: "warn-text" }, `Timeline's latest stage: ${v.blocked}.`) : null,
-    v.signals.length ? h("ul", {}, v.signals.map((s) => h("li", { class: s.level },
-      h("small", {}, s.at ? s.at.replace("T", " ").slice(0, 16) : ""), " ", s.text,
-      s.suggest ? h("span", { class: "note" }, ` → suggests ${(ACTION_LABEL[s.suggest] || s.suggest)}`) : null))) : null,
-    hints.map((t) => h("p", { class: "note" }, t)));
+// ---- activity: everything that happened, newest first --------------------------------
+function workflowEvents(v) {
+  const ev = [];
+  const w = v.workflow;
+  if (w) ev.push({ at: w.started_at, kind: "flow", icon: "play", text: "Workflow started", sub: (w.repos || []).join(" + ") });
+  if (w && w.closed_at) ev.push({ at: w.closed_at, kind: "flow", icon: "end", text: "Workflow completed" });
+  for (const c of v.history) {
+    const where = `${c.app === "desktop" ? "Claude Desktop" : "terminal"} · session ${c.session_id.slice(0, 8)}`;
+    (c.steps || []).forEach((st, i) => {
+      ev.push({ at: st.at, kind: "chat", icon: "chat", text: i === 0 ? `Task chat started with ${st.title}` : `${st.title} sent to the task chat`, sub: where });
+      if (st.opened && st.opened !== st.at) ev.push({ at: st.opened, kind: "chat", icon: "chat", text: `Task chat reopened for ${st.title}`, sub: where });
+    });
+  }
+  for (const d of v.docs) ev.push({ at: d.modified, kind: "doc", icon: "file", text: `${d.name} saved`, sub: d.repo, doc: d });
+  for (const f of v.code_facts) for (const c of f.commits) ev.push({ at: c.at, kind: "commit", icon: "commit", text: c.subject, sub: `${f.repo} · ${c.sha} · ${c.author}` });
+  if (v.progress) for (const r of v.progress.rows) {
+    if (/^\d{4}-\d\d-\d\d$/.test(r.date)) ev.push({ at: `${r.date}T12:00:00`, dateOnly: true, kind: "log", icon: "log", text: `#${r.n} ${r.what}`, sub: [r.phase, r.files].filter(Boolean).join(" · ") });
+  }
+  return ev.filter((e) => e.at && !Number.isNaN(new Date(e.at).getTime()))
+    .sort((a, b) => new Date(b.at) - new Date(a.at));
 }
 
-const ACTION_LABEL = { qa_issues: "QA found issues", qa_passed: "QA approved", explain_blocker: "Explain the blocker" };
+function dayLabel(iso) {
+  const d = new Date(iso), today = new Date();
+  const key = (x) => x.toDateString();
+  if (key(d) === key(today)) return "Today";
+  if (key(d) === key(new Date(today.getTime() - 86400000))) return "Yesterday";
+  return d.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", year: d.getFullYear() === today.getFullYear() ? undefined : "numeric" });
+}
+
+function activityFeed(issue, v) {
+  const events = workflowEvents(v);
+  const list = h("div", { class: "wf-feed-list" });
+  let limit = 18;
+  const draw = () => {
+    const shown = events.slice(0, limit);
+    const groups = [];
+    for (const e of shown) {
+      const label = dayLabel(e.at);
+      if (!groups.length || groups[groups.length - 1].label !== label) groups.push({ label, items: [] });
+      groups[groups.length - 1].items.push(e);
+    }
+    put(list, groups.map((g) => h("section", { class: "wf-day" },
+      h("h5", {}, g.label),
+      h("ol", {}, g.items.map((e) => h("li", { class: `wf-ev ${e.kind}` },
+        h("span", { class: "wf-ev-dot" }, wfIcon(e.icon, 13)),
+        h("div", { class: "wf-ev-body" },
+          e.doc ? h("button", { type: "button", class: "linkish wf-ev-text", onclick: () => openDoc(issue, e.doc) }, e.text) : h("div", { class: "wf-ev-text", title: e.text }, e.text),
+          e.sub ? h("small", { class: "wf-ev-sub", title: e.sub }, e.sub) : null),
+        h("time", { datetime: e.at, title: niceTime(e.at) }, e.dateOnly ? "" : new Date(e.at).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" }))))))),
+    events.length > limit ? h("button", { type: "button", class: "btn ghost small wf-more-btn", onclick: () => { limit += 30; draw(); } },
+      `Show ${Math.min(30, events.length - limit)} more`) : null);
+  };
+  draw();
+  return h("section", { class: "wf-feed" },
+    h("div", { class: "wf-sec-head" }, h("h4", {}, "Activity"), h("small", {}, events.length ? `${plural(events.length, "event")} · docs, chats, commits, progress` : "")),
+    events.length ? list : h("p", { class: "wf-empty" }, "Nothing has happened yet. Init starts the task's timeline folder."));
+}
+
+// ---- the side column ----------------------------------------------------------------
+function sideSection(title, sub, ...body) {
+  return h("section", { class: "wf-side-sec" }, h("div", { class: "wf-sec-head" }, h("h4", {}, title), sub ? h("small", {}, sub) : null), ...body);
+}
+
+function estimateSection(v) {
+  const e = v.estimate;
+  if (!e) return sideSection("Estimate", null, h("p", { class: "wf-empty" }, "No estimate yet. Estimate writes estimate.md with the points and hours."));
+  const hours = e.points.map((p) => parseFloat(p.hours) || 0);
+  const max = Math.max(1, ...hours);
+  const manual = hoursOf(e.manual) ?? hoursOf(e.total);
+  const ai = hoursOf(e.ai);
+  const top = Math.max(manual || 0, ai || 0, 1);
+  return sideSection("Estimate", `estimate.md · ${when(e.modified)}`,
+    e.points.length ? h("ul", { class: "wf-bars" }, e.points.map((p, i) => h("li", {},
+      h("span", { class: "wf-bar-label", title: p.text }, p.text),
+      h("span", { class: "wf-bar-track" }, h("span", { class: "wf-bar-fill", style: `width: ${Math.max(3, (hours[i] / max) * 100)}%` })),
+      h("span", { class: "wf-bar-value" }, `${p.hours}h`)))) : null,
+    manual !== null || ai !== null ? h("div", { class: "wf-compare" },
+      manual !== null ? h("div", { class: "wf-compare-row manual" }, h("span", {}, "Manual"),
+        h("span", { class: "wf-bar-track" }, h("span", { class: "wf-bar-fill", style: `width: ${(manual / top) * 100}%` })), h("strong", {}, `${manual}h`)) : null,
+      ai !== null ? h("div", { class: "wf-compare-row ai" }, h("span", {}, "AI-assisted"),
+        h("span", { class: "wf-bar-track" }, h("span", { class: "wf-bar-fill", style: `width: ${(ai / top) * 100}%` })), h("strong", {}, `${ai}h`)) : null) : null,
+    e.buffers ? h("p", { class: "wf-fine" }, `With risk buffers: ${e.buffers}`) : null,
+    e.previous ? h("p", { class: "wf-fine" }, e.previous) : null);
+}
+
+// Where the task's code is: its branch and the workspace it runs in (timeline-desk.json "workspace"), per repo.
+const shortPath = (path) => String(path || "").replace(/^\/home\/[^/]+/, "~");
+
+function workspaceSection(v) {
+  const facts = v.code_facts.filter((f) => f.branch || v.repos.chosen.includes(f.repo));
+  return sideSection("Workspace", null, h("dl", { class: "wf-ws" }, facts.flatMap((f) => {
+    const worktree = f.workspace === "worktree";
+    const folder = worktree ? (f.checked_out && f.checked_out !== f.path ? f.checked_out : null) : f.path;
+    const where = h("span", { class: "wf-ws-space", title: folder || "" },
+      worktree ? "Own worktree" : "Shared main checkout", folder ? ` · ${shortPath(folder)}` : "");
+    let body;
+    if (f.error) body = [where, h("span", { class: "warn-text" }, f.error)];
+    else if (!f.branch) {
+      body = [h("span", { class: "note" }, "No branch yet"), where,
+        h("span", { class: "wf-ws-hint" }, `Start working creates ${v.issue}-… from ${f.base}.`)];
+    } else {
+      const active = Boolean(f.checked_out);
+      body = [h("span", { class: "wf-ws-line" }, h("span", { class: "wf-branch" }, wfIcon("branch", 12), f.branch),
+        h("span", { class: `wf-ws-state ${active ? "on" : ""}` }, active ? "Active here" : "Not active")),
+      where,
+      active ? null : h("span", { class: "wf-ws-hint" }, worktree ? "Continue working opens its worktree." : "Continue working switches the checkout to this branch.")];
+    }
+    return [h("dt", {}, f.repo), h("dd", {}, body)];
+  })));
+}
+
+// The task's commits per project: each repo has its own branch, base and history, so each gets its own group.
+function commitsSection(v) {
+  const facts = v.code_facts.filter((f) => f.branch);
+  if (!facts.length) return null;
+  const total = facts.reduce((sum, f) => sum + (f.ahead || 0), 0);
+  return sideSection("Commits", `${plural(total, "commit")} across ${plural(facts.length, "project")}`, facts.map((f) => {
+    const head = h("div", { class: "wf-commit-head" },
+      h("strong", {}, f.repo),
+      h("span", { class: "wf-branch" }, wfIcon("branch", 12), f.branch),
+      h("span", { class: "wf-commit-count" }, f.ahead === null ? "not compared" : `${plural(f.ahead, "commit")} not on ${f.base}`));
+    let body;
+    if (f.ahead === null) body = h("p", { class: "wf-fine" }, `Couldn't compare the branch with origin/${f.base}.`);
+    else if (!f.ahead) body = h("p", { class: "wf-fine" }, `No commits of its own yet: the branch still matches origin/${f.base}.`);
+    else {
+      body = [h("ol", {}, f.commits.map((c) => h("li", {},
+        h("span", { class: "wf-graph-dot", "aria-hidden": "true" }),
+        h("div", {}, h("div", { class: "wf-graph-subject", title: c.subject }, c.subject),
+          h("small", { title: niceTime(c.at) }, h("code", { class: "tl-sha" }, c.sha), ` ${c.author} · ${when(c.at)} · ${ago(c.at)}`))))),
+      f.ahead > f.commits.length ? h("p", { class: "wf-fine" }, `… and ${f.ahead - f.commits.length} older`) : null];
+    }
+    return h("div", { class: "wf-graph" }, head, body);
+  }));
+}
+
+function docsSection(issue, v) {
+  return sideSection("Task docs", `timeline/${issue}/`,
+    v.docs.length ? h("div", { class: "wf-doc-tiles" }, v.docs.map((d) => h("button", { type: "button", class: "wf-doc-tile", onclick: () => openDoc(issue, d), title: `Open ${d.name}` },
+      wfIcon("file", 18),
+      h("span", { class: "wf-doc-name" }, d.name),
+      h("small", {}, `${Math.max(1, Math.round(d.size / 1024))} KB · ${ago(d.modified)}`),
+      d.repo !== v.repos.home ? h("small", { class: "wf-doc-repo" }, d.repo) : null)))
+      : h("p", { class: "wf-empty" }, `None yet. Init writes them in ${v.repos.home || "the task's repo"}.`));
+}
+
+function chatsSection(v) {
+  if (!v.history.length) return null;
+  const copy = (c) => {
+    const b = h("button", { type: "button", class: "btn ghost small", title: `Copy the command that opens this chat in Claude Desktop:\n${c.command}` }, "Copy command");
+    b.addEventListener("click", async () => {
+      try { await navigator.clipboard.writeText(c.command); toast("Copied. Run it in a terminal to open the chat in Claude Desktop."); }
+      catch { toast("Couldn't copy — clipboard not available.", true); }
+    });
+    return b;
+  };
+  return sideSection("Chats", v.history.length === 1 ? "one chat holds every step" : `${plural(v.history.length, "chat")}; steps go into the newest`, h("ul", { class: "wf-chat-list" }, v.history.map((c) => h("li", { class: c.open || c.preparing ? "open" : c.error ? "bad" : "" },
+    h("span", { class: "wf-chat-dot", "aria-hidden": "true" }),
+    h("div", {},
+      h("div", {}, h("strong", {}, "Task chat"), h("span", { class: `wf-app-tag ${inDesktop(c) ? "desktop" : "terminal"}` }, inDesktop(c) ? "Desktop" : "Terminal"),
+        c.preparing ? h("span", { class: "wf-chat-live" }, "preparing") : c.open ? h("span", { class: "wf-chat-live" }, c.activity ? c.activity.label : "open") : null),
+      h("small", {}, `started ${when(c.started_at)}${c.last_opened_at !== c.started_at ? ` · reopened ${when(c.last_opened_at)}` : ""}`),
+      c.steps && c.steps.length ? h("span", { class: "wf-chat-steps" }, c.steps.map((st) => h("span", { title: `sent ${when(st.at)}` }, st.title))) : null,
+      c.error ? h("small", { class: "wf-chat-error" }, c.error) : null,
+      h("code", { class: "wf-chat-id", title: c.resumable ? "Session id" : "Session id (no session log on this computer yet)" }, c.session_id)),
+    c.resumable ? copy(c) : null))));
+}
+
+// The task's chat is open in Claude Desktop, so the desk can't add the step itself: the chat comes to the front, and
+// this gives you the step's message to paste there.
+function pasteDialog(issue, label, text) {
+  const dialog = h("dialog", { class: "tl-dialog wf-doc-dialog", "aria-label": `Paste ${label}` });
+  const copy = h("button", { type: "button", class: "btn" }, "Copy message");
+  const doCopy = async () => {
+    try { await navigator.clipboard.writeText(text); copy.textContent = "Copied"; toast("Copied. Paste it into the task's chat in Claude Desktop and send it."); }
+    catch { toast("Couldn't copy — select the text and copy it by hand.", true); }
+  };
+  copy.addEventListener("click", doCopy);
+  dialog.append(
+    h("header", {}, h("div", {}, h("h2", {}, `${label}: paste this into the chat`),
+      h("small", { class: "note" }, `#${issue}'s chat is open in Claude Desktop, so the desk can't add the step itself. The chat is coming to the front: paste this message there and send it.`)),
+      h("div", { class: "wf-doc-tools" }, copy, h("button", { type: "button", class: "tl-dialog-x", "aria-label": "Close", onclick: () => dialog.close() }, "×"))),
+    h("div", { class: "wf-doc-body" }, h("pre", { class: "md-code wf-paste" }, text)));
+  dialog.addEventListener("click", (ev) => { if (ev.target === dialog) dialog.close(); });
+  const scrollWas = document.body.style.overflow;
+  dialog.addEventListener("close", () => { document.body.style.overflow = scrollWas; dialog.remove(); });
+  document.body.append(dialog);
+  document.body.style.overflow = "hidden";
+  dialog.showModal();
+  doCopy();  // usually allowed right after the click; the button is there when it isn't
+}
+
+// A task doc in a reading dialog.
+async function openDoc(issue, d) {
+  const body = h("div", { class: "wf-doc-body" }, h("p", { class: "note" }, `Loading ${d.name}…`));
+  const dialog = h("dialog", { class: "tl-dialog wf-doc-dialog", "aria-label": d.name });
+  const copy = h("button", { type: "button", class: "btn ghost small", disabled: true }, "Copy");
+  dialog.append(h("header", {}, h("div", {}, h("h2", {}, d.name), h("small", { class: "note" }, `${d.repo} · timeline/${issue}/ · changed ${when(d.modified)}`)),
+    h("div", { class: "wf-doc-tools" }, copy, h("button", { type: "button", class: "tl-dialog-x", "aria-label": "Close", onclick: () => dialog.close() }, "×"))), body);
+  dialog.addEventListener("click", (ev) => { if (ev.target === dialog) dialog.close(); });
+  const scrollWas = document.body.style.overflow;
+  dialog.addEventListener("close", () => { document.body.style.overflow = scrollWas; dialog.remove(); });
+  document.body.append(dialog);
+  document.body.style.overflow = "hidden";
+  dialog.showModal();
+  try {
+    const doc = await api(`/api/workflow/${encodeURIComponent(issue)}/doc/${encodeURIComponent(d.name)}?repo=${encodeURIComponent(d.repo)}`);
+    copy.disabled = false;
+    copy.addEventListener("click", async () => {
+      try { await navigator.clipboard.writeText(doc.text); toast(`Copied ${doc.name}.`); }
+      catch { toast("Couldn't copy — clipboard not available.", true); }
+    });
+    put(body, /\.md$/.test(doc.name) ? markdown(doc.text) : h("pre", { class: "md-code" }, doc.text));
+  } catch (error) {
+    put(body, h("p", { class: "error" }, error.message));
+  }
+}
+
+async function act(el, v, code, action) {
+  const issue = v.issue;
+  const repos = flowRepos.get(issue) || v.repos.chosen;
+  if (["init", "estimate", "reestimate", "work", "work_new"].includes(action.kind) && !repos.length) { toast("Pick at least one repo.", true); return; }
+  if ((action.kind === "work" && !action.resume) || action.kind === "work_new") {
+    const facts = v.code_facts.filter((f) => repos.includes(f.repo));
+    const where = facts.map((f) => `${f.repo}: ${f.branch ? `branch ${f.branch}` : `a new ${issue}-… branch from origin/${f.base}`}`
+      + (f.workspace === "worktree" ? " in its own worktree" : " in the main checkout")).join("; ");
+    if (!await confirmDialog({ title: `${action.label} on #${issue}?`, ok: action.label,
+      text: `${where}. Claude opens in ${v.chats_in === "desktop" ? "Claude Desktop (after a short briefing turn: say go there)" : "a terminal"}, implements the task and waits there: it doesn't commit, run checks or release.` })) return;
+  } else if (action.kind === "close") {
+    if (!await confirmDialog({ title: `Complete the workflow of #${issue}?`, text: action.help, ok: "Complete workflow" })) return;
+  }
+  try {
+    const r = await flowPost(issue, "action", { kind: action.kind, repos, code });
+    flowRepos.delete(issue);
+    document.dispatchEvent(new CustomEvent("workflow-changed", { detail: issue }));  // the Workflows list redraws at once
+    const done = r.done || {};
+    if (done.paste) pasteDialog(issue, action.label, done.paste);
+    else if (done.session_id) {
+      const step = action.label.replace(/^Continue /, "");
+      const text = done.app === "desktop"
+        ? { new: "Preparing the task's chat: it opens in Claude Desktop with the task's header in a few seconds. Say go there.",
+          add: `Adding ${step} to the task's chat: it opens in Claude Desktop in a few seconds. Say go there.`,
+          resume: done.focused ? "The task's chat is already open in Claude Desktop: bringing it to the front." : "Opening the task's chat in Claude Desktop…" }[done.mode]
+        : { new: "Claude opened in a terminal.", add: `The task's chat reopened in a terminal with ${step} as its next message.`,
+          resume: "The task's chat reopened in a terminal." }[done.mode];
+      toast(`${text}${done.note ? ` ${done.note}` : ""}`, Boolean(done.note));
+    }
+    if (el.isConnected) showWorkflowView(el, r, code || r.code || null);
+  } catch (error) {
+    toast(error.message, true);
+    await loadWorkflow(el, issue, code);
+  }
+}
 
 function renderWorkflow(el, v, code) {
-  const issue = v.issue;
-  if (!v.workflow) {
-    put(el, h("div", { class: "wf-head" }, h("h3", {}, "Workflow"), h("span", { class: "pill none" }, "Not started")),
-      stepper(v.steps), startForm(el, issue, code, v),
-      h("h4", {}, "Task docs"), docsList(issue, code, v));
+  if (!v.configured) {
+    put(el, h("div", { class: "wf-head" }, h("h3", {}, "Workflow")),
+      h("p", { class: "note" }, "No code repos in timeline-desk.json yet, so the desk has nowhere to open Claude. Add the task's repo there (see timeline-desk.example.json)."));
     return;
   }
-  const w = v.workflow;
-  const open = v.runs.find((r) => !r.decision);
-  put(el,
-    h("div", { class: "wf-head" },
-      h("h3", {}, "Workflow"),
-      h("span", { class: `pill ${v.status.code}` }, v.status.label),
-      h("span", { class: "note" }, [w.repo, w.branch && `branch ${w.branch}`, w.qa_round ? `QA round ${w.qa_round + 1}` : null,
-        `started ${when(w.started_at)}`].filter(Boolean).join(" · "))),
-    stepper(v.steps),
-    timelineBox(v),
-    stepCard(v),
-    findingsBox(el, issue, code, v),
-    open ? runCard(issue, open, true) : null,
-    actionBar(el, issue, code, v),
-    resetForm(el, issue, code, v),
-    previousRuns(issue, v, open),
-    h("details", { class: "wf-section" }, h("summary", {}, `Decisions (${v.events.length})`),
-      h("ol", { class: "wf-log" }, v.events.map((e) => h("li", {},
-        h("small", {}, when(e.at)), h("strong", {}, EVENT_LABEL[e.kind] || e.kind),
-        e.step ? h("span", { class: "note" }, ` · ${(v.steps.find((s) => s.key === e.step) || {}).title || e.step}`) : null,
-        e.run_id ? h("span", { class: "note" }, ` · run ${e.run_id}`) : null,
-        e.note ? h("div", { class: "text" }, e.note) : null)))),
-    h("details", { class: "wf-section", open: true }, h("summary", {}, `Task docs (${v.docs.length})`), docsList(issue, code, v)));
+  const panel = h("div", { class: "wfp" },
+    hero(el, v, code),
+    v.timeline_error ? h("p", { class: "warn-text" }, `Couldn't read the task from Timeline: ${v.timeline_error}`) : null,
+    flowChart(el, v, code),
+    kpis(v),
+    h("div", { class: "wf-body" },
+      activityFeed(v.issue, v),
+      h("aside", { class: "wf-side" }, estimateSection(v), workspaceSection(v), commitsSection(v), docsSection(v.issue, v), chatsSection(v))));
+  put(el, panel);
+  requestAnimationFrame(() => panel.classList.toggle("narrow", panel.clientWidth < 980));
 }
 
 // ---- workflows overview -----------------------------------------------------
-// Every task workflow, grouped by what it needs: you, Claude, QA, or nothing.
+// Every task workflow, grouped by what it needs: you, Claude, nothing yet, or completed.
 const FLOW_GROUPS = [
-  { key: "you", label: "Needs you", codes: ["attention", "needs_you"] },
-  { key: "running", label: "Running", codes: ["running"] },
-  { key: "waiting", label: "Waiting on QA", codes: ["waiting"] },
-  { key: "stopped", label: "Stopped", codes: ["stopped"] },
-  { key: "done", label: "Done", codes: ["done"] },
+  { key: "you", label: "Waiting for you", codes: ["needs_you"] },
+  { key: "running", label: "Claude working", codes: ["running"] },
+  { key: "open", label: "Open", codes: ["in_progress", "estimated", "initialized", "not_started"] },
+  { key: "closed", label: "Completed", codes: ["closed"] },
 ];
 
 let flowListTimer = null;
+
+// The flowchart in one line, for the list: a small track with a dot per step.
+function flowSteps(w) {
+  const s = w.steps || {};
+  const steps = [["init", "Init"], ["estimate", "Estimate"], ["work", "Working"], ["end", "Complete"]];
+  const current = steps.find(([k]) => !s[k]);
+  return h("span", { class: "wfl-track", title: steps.map(([k, label]) => `${label}: ${s[k] ? "done" : "not yet"}`).join(" · ") },
+    steps.map(([k, label]) => h("span", { class: `wfl-stop${s[k] ? " done" : ""}${current && current[0] === k ? " cur" : ""}` },
+      h("i", { "aria-hidden": "true" }), h("span", {}, label))));
+}
 
 async function showWorkflows(arg) {
   const view = currentView();
@@ -2162,22 +2390,40 @@ async function showWorkflows(arg) {
   loading("Loading workflows…");
   let { workflows } = await api("/api/workflows");
   cache.workflows = new Map(workflows.map((w) => [String(w.issue), w]));
-  if (!workflows.length) {
-    put(view, h("p", { class: "note" }, "No workflows yet. Open a task (from the planner or the Task tab) and start one."));
-    return;
-  }
   // The same facts as a planner card (stage rail, stage, deadline, flag, support), where the task is on the planner.
-  const [p, boards] = await Promise.all([getPlanner().catch(() => null), getBoards().catch(() => ({}))]);
+  const p = await getPlanner().catch(() => null);
   const planned = new Map();
   if (p) for (const period of Object.values(p.periods)) for (const t of period.tasks) if (!planned.has(String(t.issue_number))) planned.set(String(t.issue_number), { ...t, period: period.label });
-  await loadStatuses(workflows.map((w) => w.issue)).catch(() => null);
+  const wanted = /^\d{1,7}$/.test(String(arg || "")) ? String(arg) : "";
+  await loadStatuses([...workflows.map((w) => w.issue), ...(wanted ? [wanted] : [])]).catch(() => null);
 
   const order = (list) => FLOW_GROUPS.flatMap((g) => list.filter((w) => g.codes.includes(w.status.code)));
-  let selected = String(arg || "");
-  if (!workflows.some((w) => String(w.issue) === selected)) selected = String(order(workflows)[0].issue);
+  // A task opened here without a workflow yet (from a + Workflow badge, a Workflow link or the box below) gets its
+  // own entry at the top until its first button creates the workflow.
+  const draftOf = (id) => {
+    const t = planned.get(id);
+    return { issue: id, draft: true, title: (t && t.title) || "", code: flowCodes.get(id) || (t && t.code) || null,
+      url: (t && t.url) || null, repos: [], docs: [], steps: {}, status: { code: "none", label: "No workflow yet", short: "New" } };
+  };
+  let selected = wanted || (workflows.length ? String(order(workflows)[0].issue) : "");
+  let draft = selected && !workflows.some((w) => String(w.issue) === selected) ? draftOf(selected) : null;
+  const entry = (id) => workflows.find((x) => String(x.issue) === id) || (draft && draft.issue === id ? draft : null);
 
   const list = h("nav", { class: "wfl-list", "aria-label": "Workflows" });
   const detail = h("div", { class: "wfd" });
+
+  // Open any task here by its issue number: the way to start a workflow for a task that has no badge on screen.
+  const opener = (() => {
+    const input = h("input", { type: "text", inputmode: "numeric", placeholder: "Issue number, e.g. 6445", "aria-label": "Issue number", maxlength: "7" });
+    const form = h("form", { class: "wfl-open" }, input, h("button", { type: "submit", class: "btn small" }, "Open"));
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const id = input.value.trim().replace(/^#/, "");
+      if (!/^\d{1,7}$/.test(id)) { toast("Type an issue number.", true); input.focus(); return; }
+      location.hash = `#/workflows/${id}`;
+    });
+    return form;
+  })();
 
   const facts = (w) => {
     const t = planned.get(String(w.issue));
@@ -2187,23 +2433,24 @@ async function showWorkflows(arg) {
       t ? chip(t.period, "muted") : null,
       chip((t && t.stage_status) || "Not on planner", "muted"),
       t ? deadlineChip(t) : null,
-      w.code && boards && boards[String(w.code)] ? chip(boards[String(w.code)], "muted") : null);
+      w.repos.map((r) => chip(r, "muted")));
   };
 
   const item = (w) => {
     const id = String(w.issue);
     const t = planned.get(id);
-    const a = h("a", { class: "wfl", href: `#/workflows/${id}`, "aria-current": id === selected ? "true" : null },
+    const a = h("a", { class: `wfl${w.draft ? " draft" : ""}`, href: `#/workflows/${id}`, "aria-current": id === selected ? "true" : null },
       h("span", { class: "wfl-top" }, h("span", { class: "issue" }, `#${id}`),
         h("span", { class: `pill ${w.status.code}` }, w.status.label.length > 40 ? w.status.short : w.status.label)),
-      h("span", { class: "wfl-title" }, w.title || (t && t.title) || "(no title)", " ", openInTimeline(id, w.url)),
-      h("small", { class: "note" }, `${w.step_title} · since ${when(w.step_since || w.updated_at)}`),
-      w.newest_signal ? h("small", { class: "wfl-signal" }, w.newest_signal.text) : null,
+      h("span", { class: "wfl-title" }, w.title || (t && t.title) || (w.draft ? "Loading…" : "(no title)"), " ", openInTimeline(id, w.url)),
+      w.draft ? h("small", { class: "note" }, "Press Init, Estimate or Start working on the right to start its workflow.") : flowSteps(w),
+      w.draft ? null : h("small", { class: "note" }, [w.repos.join(" + "), w.docs.length ? w.docs.join(", ") : "no docs", `since ${when(w.started_at)}`].join(" · ")),
       rail(cache.statuses.get(id)));
     a.addEventListener("click", (e) => {
       if (e.metaKey || e.ctrlKey || e.shiftKey) return;
       e.preventDefault();
       selected = id;
+      if (draft && draft.issue !== id) draft = null;  // leaving a task without a workflow drops its entry
       history.replaceState(null, "", `#/workflows/${id}`);  // no hashchange: only the right side reloads
       drawList();
       drawDetail();
@@ -2211,43 +2458,58 @@ async function showWorkflows(arg) {
     return a;
   };
 
-  const drawList = () => put(list, ...FLOW_GROUPS.map((g) => {
-    const items = workflows.filter((w) => g.codes.includes(w.status.code));
-    if (!items.length) return null;
-    return h("section", { class: "wfl-group" }, h("h3", {}, `${g.label} (${items.length})`), items.map(item));
-  }));
+  const drawList = () => put(list, opener,
+    draft ? h("section", { class: "wfl-group" }, h("h3", {}, "New"), item(draft)) : null,
+    !workflows.length && !draft ? h("p", { class: "note wfl-empty" }, "No workflows yet. Open a task above, or use a task's + Workflow badge (Planner, Task list) or its Workflow link (Task page, Jira panel).") : null,
+    ...FLOW_GROUPS.map((g) => {
+      const items = workflows.filter((w) => g.codes.includes(w.status.code));
+      if (!items.length) return null;
+      const section = h("section", { class: "wfl-group" }, h("h3", {}, `${g.label} (${items.length})`), items.map(item));
+      return g.key === "closed" && !items.some((w) => String(w.issue) === selected)
+        ? h("details", { class: "wfl-group" }, h("summary", {}, `${g.label} (${items.length})`), items.map(item)) : section;
+    }));
 
   const drawDetail = () => {
-    const w = workflows.find((x) => String(x.issue) === selected);
+    const w = entry(selected);
+    if (!w) { put(detail, h("p", { class: "note" }, "Pick a workflow on the left, or open a task by its issue number.")); return; }
     const panel = h("section", { class: "wf", "aria-label": `Workflow #${selected}` }, h("p", { class: "note" }, "Loading the workflow…"));
+    const titleEl = h("h2", {}, w.title || (w.draft ? "Loading…" : "(no title)"));
     put(detail,
       h("header", { class: "wfd-head" },
         h("div", { class: "wfd-title" },
           h("span", { class: "issue" }, `#${selected}`),
-          h("h2", {}, w.title || "(no title)"),
+          titleEl,
           openInTimeline(selected, w.url),
           h("a", { class: "btn ghost", href: `#/task/${selected}` }, "Open task page")),
         facts(w),
         rail(cache.statuses.get(selected))),
       panel);
-    loadWorkflow(panel, selected, w.code || null);
+    loadWorkflow(panel, selected, w.code || null).then((v) => {
+      if (!v || w.title) return;
+      put(titleEl, v.title || "(no title)");  // a task without a workflow: its title comes with the view
+      if (w.draft) { w.title = v.title || ""; w.url = v.url || w.url; drawList(); }
+    });
   };
 
   drawList();
   put(view, h("div", { class: "wfl-layout" }, list, detail));
   drawDetail();
 
-  // Keep the list's statuses current (the open panel refreshes itself).
+  // Keep the list's statuses current (the open panel refreshes itself); a button that created or changed a
+  // workflow redraws it at once.
   const refreshList = async () => {
     if (!list.isConnected) return;
     try {
       workflows = (await api("/api/workflows")).workflows;
       cache.workflows = new Map(workflows.map((x) => [String(x.issue), x]));
-      if (workflows.some((x) => String(x.issue) === selected)) drawList();
+      if (draft && workflows.some((x) => String(x.issue) === draft.issue)) draft = null;  // its first button started it
+      drawList();
     } catch { /* next time */ }
-    flowListTimer = setTimeout(refreshList, 15000);
   };
-  if (list.isConnected) flowListTimer = setTimeout(refreshList, 15000);
+  const tick = async () => { await refreshList(); if (list.isConnected) flowListTimer = setTimeout(tick, 15000); };
+  const changed = () => { if (!list.isConnected) { document.removeEventListener("workflow-changed", changed); return; } refreshList(); };
+  document.addEventListener("workflow-changed", changed);
+  if (list.isConnected) flowListTimer = setTimeout(tick, 15000);
 }
 
 // ---- jira board (cards are stored in SQLite; you add them from your assigned tasks) ----
@@ -2618,6 +2880,7 @@ async function showJira() {
       factList([
         ["Jira", c.since ? h("span", { class: `jd-since ${staleClass(c.since)}`, title: `In this column since ${c.since.replace("T", " ")}` }, `${c.status}, for ${since(c.since)}`) : c.status],
         ["Pull requests", cache.guard && cache.guard.rows.has(String(c.issue_number)) ? guardSlot(c.issue_number) : "not checked"],
+        ["Workflow", workflowNav(c.issue_number, (/\/list\/(\d+)\//.exec(c.url || "") || [])[1] || null)],
         ["Release", o.release_state],
         ["Timeline", o.stage_status || o.task_status || "–"],
         ["Deadline", h("span", {}, o.deadline ? niceDate(o.deadline, false) : "none", " ", flagBadge(o.deadline_flag))],
@@ -2703,13 +2966,6 @@ async function showJira() {
   const commitsTab = (o) => h("div", {},
     o.commits.length ? h("ul", { class: "commit-list" }, o.commits.map(commitRow)) : h("p", { class: "note" }, "No commits linked to this task."));
 
-  function workflowTab(c) {
-    const el = h("section", { class: "wf", "aria-label": "Workflow" }, h("p", { class: "note" }, "Loading the workflow…"));
-    const code = (/\/list\/(\d+)\//.exec(c.url || "") || [])[1] || null;
-    loadWorkflow(el, String(c.issue_number), code);  // the same panel as on the task page: its buttons, runs and history
-    return h("div", {}, el);
-  }
-
   function pullRequestsTab(c) {
     return h("div", {}, guardBox(c.issue_number, c.title),
       h("p", { class: "note jd-nobox" }, "No PR check for this task: it is still in development without an open PR, live without an open PR, or not one of your duell-admin or duell-pos tasks (planner, watchlist, workflows)."));
@@ -2719,7 +2975,6 @@ async function showJira() {
     ["overview", "Overview", () => null],
     ["history", "History", (o) => o && o.events.length],
     ["conversation", "Conversation", (o) => o && o.comments.length],
-    ["workflow", "Workflow", () => null],
     ["prs", "Pull requests", () => null],
     ["commits", "Commits", (o) => o && o.commits.length],
   ];
@@ -2745,13 +3000,12 @@ async function showJira() {
     const tabs = h("div", {});
     let loaded = null;  // the overview, once it arrived
     let failure = null; // or why it didn't
-    // Workflow and Pull requests don't need the overview, so those tabs work while it loads or if Timeline can't be read.
+    // Pull requests doesn't need the overview, so that tab works while it loads or if Timeline can't be read.
     const show = () => {
       const o = loaded;
       put(tabs, panelTabs(c, o, show));
       let content;
-      if (panelTab === "workflow") content = workflowTab(c);
-      else if (panelTab === "prs") content = pullRequestsTab(c);
+      if (panelTab === "prs") content = pullRequestsTab(c);
       else if (failure) content = h("p", { class: "error", role: "alert" }, failure.message, " ",
         h("button", { type: "button", class: "btn ghost small", onclick: () => { overviews.delete(issue); drawDetail(); } }, "Try again"));
       else if (!o) content = h("p", { class: "note" }, "Loading the task…");
@@ -4822,7 +5076,6 @@ function todayMatches(rec, q) {
     rec.issue, rec.title,
     rec.jira,
     rec.status && rec.status.stage_status,
-    rec.wf && rec.wf.step_title,
     rec.wf && rec.wf.status && rec.wf.status.label,
     ...rec.qaTags.map((x) => x.tag),
     ...rec.branches.map((b) => b.branch),
@@ -4976,10 +5229,9 @@ function todayStatusCells(rec, { compact = false } = {}) {
 function todayWorkflowLink(wf) {
   if (!wf) return null;
   const code = wf.status && wf.status.code;
-  const tone = (code === "attention" || code === "needs_you") ? "warn" : code === "running" ? "live" : code === "done" ? "ok" : "";
-  const label = wf.status && wf.status.short ? wf.status.short : wf.step_title;
-  const title = `Workflow: ${wf.step_title} — ${(wf.status && wf.status.label) || wf.state}`
-    + (wf.newest_signal && wf.newest_signal.text ? ` · ${wf.newest_signal.text}` : "");
+  const tone = code === "needs_you" ? "warn" : code === "running" ? "live" : code === "closed" ? "ok" : "";
+  const label = (wf.status && wf.status.short) || wf.state;
+  const title = `Workflow: ${(wf.status && wf.status.label) || wf.state}`;
   return h("a", { class: `tdd-wf ${tone}`, href: `#/workflows/${wf.issue}`, title },
     "WF: ", label);
 }
@@ -6588,7 +6840,7 @@ const SOURCE_ICONS = {
     path: "M6 3v12M18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM18 9a9 9 0 0 1-9 9" },
 };
 const PAGE_SOURCES = {
-  today: ["live", "cache", "db", "git"], daylog: ["live", "db", "git"], planner: ["live", "cache", "db", "git"], workflows: ["live", "cache", "db"], changes: ["db"],
+  today: ["live", "cache", "db", "git"], daylog: ["live", "db", "git"], planner: ["live", "cache", "db", "git"], workflows: ["live", "cache", "db", "git"], changes: ["db"],
   coverage: ["db", "git"], releases: ["live", "db", "git"], task: ["live", "db", "git"], jira: ["live", "db"],
 };
 
@@ -6661,17 +6913,6 @@ async function showHelp(arg) {
       h("dt", {}, "When it changes"), h("dd", {}, fill(p.refresh)),
       h("dt", {}, "How it works"), h("dd", {}, fill(p.how)),
       p.know.length ? [h("dt", {}, "Good to know"), h("dd", {}, list(p.know))] : null));
-  const steps = about && about.workflow_steps || [];
-  const stepRows = steps.map((st) => h("tr", {},
-    h("th", {}, st.title, st.optional ? h("small", { class: "note" }, " optional") : null, st.extra ? h("small", { class: "note" }, " only after a live bug") : null,
-      st.side ? h("small", { class: "note" }, " side run") : null),
-    h("td", {}, st.run
-      ? [st.repeat ? h("p", {}, "Repeats: one item per run, until nothing remains.") : null,
-        h("p", {}, h("strong", {}, "Reads: "), (st.reads || []).join("; ")),
-        h("p", {}, h("strong", {}, "Writes: "), (st.writes || []).join("; ")),
-        h("p", {}, h("strong", {}, "Won't: "), (st.wont || []).join("; ")),
-        h("p", {}, h("strong", {}, "You approve when: "), st.approve || "")]
-      : h("p", {}, st.about || ""))));
   const all = h("div", { class: "help-all" },
     block("icons", "Icons",
       h("p", { class: "note" }, "Shown next to each tab. A page that mixes sources shows each one. Hover an icon for its meaning."),
@@ -6692,20 +6933,20 @@ async function showHelp(arg) {
         : h("p", { class: "error" }, "Couldn't read the schedule from the service."),
       h("p", { class: "note" }, "Failures are logged, not fatal. Change the numbers with --heartbeat, --interval, --active-hours, or TIMELINE_HEARTBEAT_MINUTES, TIMELINE_SNAPSHOT_MINUTES, TIMELINE_ACTIVE_HOURS (then restart the service).")),
     HELP_PAGES.map(section),
-    block("workflow", "Workflow steps and rules",
-      h("p", {}, "A workflow takes one task through fixed steps. Nothing moves without a decision of yours: the page shows exactly the buttons that are possible right now, and the server refuses anything else. Every run and decision is saved with its time and note."),
-      stepRows.length ? h("table", { class: "help-table" }, h("tbody", {}, stepRows)) : h("p", { class: "note" }, "Couldn't read the steps from the service."),
-      about && about.workflow_buttons ? [h("h4", {}, "Buttons"), h("table", { class: "help-table" }, h("tbody", {}, about.workflow_buttons.map((b) =>
-        h("tr", {}, h("th", {}, b.label), h("td", {}, b.help, b.needs_note ? h("em", {}, " Needs a written reason.") : null)))))] : null,
-      about && about.run_statuses ? [h("h4", {}, "Run statuses"), h("p", {}, about.run_statuses.map((r) => r.label).join(" · "))] : null,
-      h("p", { class: "note" }, "A run is an ordinary Claude Code session in a terminal, in the task's worktree. When it ends it writes a result file (status, summary, files, commits, questions) that the desk reads. Claude never pushes, opens pull requests or merges.")),
+    block("workflow", "Workflow buttons and statuses",
+      h("p", {}, "A workflow is a small flowchart per task: Init → Estimate → Re-estimate, Init or Estimate → Start / Continue working, and Complete workflow at the end. Init, Estimate, Re-estimate and the work buttons each open Claude Code in a terminal with a fixed first message; Complete workflow and Reopen change only the status. The page shows the buttons that apply now, and the server refuses anything else."),
+      about && about.workflow_buttons ? h("table", { class: "help-table" }, h("tbody", {}, about.workflow_buttons.map((b) =>
+        h("tr", {}, h("th", {}, b.label), h("td", {}, b.help))))) : h("p", { class: "note" }, "Couldn't read the buttons from the service."),
+      about && about.workflow_statuses ? [h("h4", {}, "Statuses"), h("p", {}, about.workflow_statuses.map((r) => r.label).join(" · "),
+        h("span", { class: "note" }, ". Read from what exists: a work chat or a task branch means In progress, estimate.md Estimated (Estimate is then done and Re-estimate takes its place), task.md Initialized (Init is then done). An open chat adds whether it waits for you or is working."))] : null,
+      h("p", { class: "note" }, "A chat is an ordinary Claude Code session in a terminal, in the task's checkout, with Claude's normal permission prompts. Continue reopens the last chat of that kind (claude --resume). Claude never commits, pushes, opens pull requests, runs checks or changes Timeline.")),
     block("setup", "Setup", rows(HELP.setup)),
     block("safety", "Safety", list(HELP.safety)),
     block("stored", "Where things are stored", h("table", { class: "help-table" }, h("tbody", {}, [
-        ["Database", about ? about.database : "database/timeline_task.db", "SQLite: planner snapshots, watchlist and task events, workflows, runs, decisions, findings, Jira cards."],
-        ["Task files", "timeline/<issue>/", "task.md and the documents a workflow writes (analysis, runs). Kept out of git."],
+        ["Database", about ? about.database : "database/timeline_task.db", "SQLite: planner snapshots, watchlist and task events, workflows and their chats, Jira cards, the Daily Log."],
+        ["Task files", "timeline/<issue>/", "task.md and the documents a workflow writes (analysis.md, progress.md, estimate.md), in the task's repo. Kept out of git."],
         ["Request log", "logs/timeline-requests-<date>.jsonl", "One line per call to Timeline: time, path, status, duration. No credentials or query text."],
-        ["Boards and repos", "timeline-desk.json", "Which Timeline board belongs to which repo, and your name. Read again on every request."],
+        ["Boards and repos", "timeline-desk.json", "Which Timeline board belongs to which repo, the other code repos a workflow can use (other_repos), and your name. Read again on every request."],
         ["This browser", "localStorage", "Only small conveniences: the filters and searches on each page, when you last saw the Changes page."],
       ].map(([name, where, text]) => h("tr", {}, h("th", {}, name), h("td", {}, h("code", {}, where)), h("td", {}, text)))))),
     block("trouble", "Troubleshooting", rows(HELP.trouble)));
@@ -6716,7 +6957,7 @@ async function showHelp(arg) {
     ["icons", "Icons", "What the small icons next to each tab mean.", HELP_TOPIC_ICON.icons, HELP_SOURCES],
     ["glossary", "Words used", "Issue number, board, stage, watch, snapshot, worktree and the other terms.", HELP_TOPIC_ICON.glossary],
     ["background", "Background checks", sched ? `Keeps the database current: a check every ${minutesText(sched.heartbeat_minutes)}, a full one at least every ${minutesText(sched.full_minutes)}.` : "How the desk keeps itself current.", HELP_TOPIC_ICON.background],
-    ["workflow", "Workflow steps and rules", "Every step, every button and every run status.", HELP_TOPIC_ICON.workflow],
+    ["workflow", "Workflow buttons and statuses", "Init, Estimate, Re-estimate, Start / Continue working, Complete: what each does.", HELP_TOPIC_ICON.workflow],
     ["setup", "Setup", "Credentials, boards and repos, the service.", HELP_TOPIC_ICON.setup],
     ["safety", "Safety", "What the desk will never do, and who can reach it.", HELP_TOPIC_ICON.safety],
     ["stored", "Where things are stored", "The database, task files, logs and settings.", HELP_TOPIC_ICON.stored],

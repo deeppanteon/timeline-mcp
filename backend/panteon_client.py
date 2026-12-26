@@ -1529,7 +1529,84 @@ def _open_planner_db(base_dir: Optional[str], create: bool) -> Optional[sqlite3.
                      "PRIMARY KEY (day, seq))")
         conn.execute("PRAGMA user_version = 21")
         conn.commit()
+    if conn.execute("PRAGMA user_version").fetchone()[0] < 22:
+        _simple_workflows(conn)
+        conn.execute("PRAGMA user_version = 22")
+        conn.commit()
+    if conn.execute("PRAGMA user_version").fetchone()[0] < 23:
+        # Where each workflow chat lives: a terminal window or the Claude Desktop app (workflow.py).
+        if "app" not in {row[1] for row in conn.execute("PRAGMA table_info(workflow_sessions)")}:
+            conn.execute("ALTER TABLE workflow_sessions ADD COLUMN app TEXT NOT NULL DEFAULT 'terminal'")
+        conn.execute("PRAGMA user_version = 23")
+        conn.commit()
+    if conn.execute("PRAGMA user_version").fetchone()[0] < 24:
+        # One chat per task: the workflow keeps its chat's session id, made by its first button and used by every step.
+        if "session_id" not in {row[1] for row in conn.execute("PRAGMA table_info(workflows)")}:
+            conn.execute("ALTER TABLE workflows ADD COLUMN session_id TEXT")
+        conn.execute("UPDATE workflows SET session_id = (SELECT s.session_id FROM workflow_sessions s WHERE "
+                     "s.issue_number = workflows.issue_number ORDER BY s.id DESC LIMIT 1) WHERE session_id IS NULL")
+        conn.execute("PRAGMA user_version = 24")
+        conn.commit()
     return conn
+
+
+def _simple_workflows(conn: sqlite3.Connection) -> None:
+    """
+    Schema 22: workflows are four independent actions (workflow.py), so a
+    workflow keeps only its repos and open/closed state, plus the Claude chats
+    its buttons opened (workflow_sessions). The step-by-step tables go: runs,
+    decisions, QA findings, approvals. Each old run becomes a chat with the same
+    id (the Daily Log keys workflow events by it), intake as init, estimate as
+    estimate, every other step as work; an active workflow stays open.
+    """
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS workflows_v22 (
+            issue_number TEXT PRIMARY KEY,
+            code TEXT,
+            title TEXT NOT NULL DEFAULT '',
+            repos TEXT NOT NULL DEFAULT '',
+            state TEXT NOT NULL,
+            started_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            closed_at TEXT
+        );
+        CREATE TABLE IF NOT EXISTS workflow_sessions (
+            id INTEGER PRIMARY KEY,
+            issue_number TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            cwd TEXT NOT NULL,
+            repos TEXT NOT NULL DEFAULT '',
+            branch TEXT,
+            started_at TEXT NOT NULL,
+            last_opened_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS workflow_sessions_issue ON workflow_sessions (issue_number, id);
+        """
+    )
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if "workflow_runs" in tables and "workflows" in tables:
+        conn.execute(
+            "INSERT OR IGNORE INTO workflow_sessions (id, issue_number, kind, session_id, cwd, repos, branch, started_at, "
+            "last_opened_at) SELECT r.id, r.issue_number, CASE r.step WHEN 'intake' THEN 'init' WHEN 'estimate' THEN 'estimate' "
+            "ELSE 'work' END, r.session_id, r.cwd, COALESCE(w.repo, ''), CASE WHEN r.step IN ('intake', 'estimate') THEN NULL "
+            "ELSE w.branch END, r.started_at, COALESCE(r.ended_at, r.started_at) FROM workflow_runs r "
+            "LEFT JOIN workflows w ON w.issue_number = r.issue_number WHERE r.step NOT IN ('unblock', 'qa_reply')")
+    if "workflows" in tables:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(workflows)")}
+        if "step" in columns:  # the old shape: copy it over, then replace it
+            conn.execute(
+                "INSERT OR IGNORE INTO workflows_v22 (issue_number, code, title, repos, state, started_at, updated_at, closed_at) "
+                "SELECT issue_number, code, title, repo, CASE state WHEN 'active' THEN 'open' ELSE 'closed' END, started_at, "
+                "updated_at, CASE state WHEN 'active' THEN NULL ELSE updated_at END FROM workflows")
+            conn.execute("DROP TABLE workflows")
+        else:
+            conn.execute("DROP TABLE workflows_v22")
+            return
+    conn.execute("ALTER TABLE workflows_v22 RENAME TO workflows")
+    for table in ("workflow_runs", "workflow_events", "qa_findings", "workflow_permissions"):
+        conn.execute(f"DROP TABLE IF EXISTS {table}")
 
 
 def build_planner_snapshot(

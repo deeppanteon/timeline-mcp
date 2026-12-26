@@ -5,7 +5,7 @@ Timeline already keeps the full history of a task (status changes, comments,
 commits, deadline, hours, group, …) under `/api/task/{task_id}/timeline`, each
 event with a stable id, an author and a time. This module copies those events
 into the SQLite file the planner snapshots use (`<base>/database/timeline_task.db`),
-where the workflows (signals, QA findings) and the Today page read them.
+where the Today page and the Jira panel's History tab read them (a task with a workflow is watched).
 
 Only the tasks on the watchlist are fetched, never every task. Tasks are put on
 the watchlist by hand, and only from the user's own open tasks. Syncing is

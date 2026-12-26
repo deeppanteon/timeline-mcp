@@ -1,6 +1,6 @@
 ---
 name: timeline-intake
-description: Register a new Duell Admin timeline task and produce its initial analysis. Creates timeline/{task-id}/task.md, analysis.md, and progress.md from the timeline MCP or the user's description, with impact analysis, DB change analysis, legacy references, and a first-pass time estimate. Use when Claude is asked to start/register/create a new task, run intake, analyze a ticket before work begins, or set up a timeline folder. Fires once per task — for logging work or reporting status afterwards use `timeline-progress`.
+description: Register a new Duell timeline task and produce its initial analysis, for work in duell-admin (the new project), duell-pos (the legacy project) or both. Creates timeline/{task-id}/task.md, analysis.md, and progress.md from the timeline MCP or the user's description, with impact analysis, DB change analysis and references to the other project. Estimating is left to timeline-estimate. Use when Claude is asked to start/register/create a new task, run intake, analyze a ticket before work begins, or set up a timeline folder. Fires once per task — for logging work or reporting status afterwards use `timeline-progress`.
 argument-hint: <task-id>
 ---
 
@@ -42,27 +42,46 @@ Otherwise extract from the user message:
 
 If any field is missing, ask before proceeding.
 
+## Repositories
+
+A task's code is in **duell-admin** (the new project: Symfony 8, PHP 8.5), **duell-pos** (the legacy project: Symfony 2.8, PHP 5.6), or **both**. They are sibling checkouts (`../duell-pos` from duell-admin, `../duell-admin` from duell-pos) and share the same databases (`kasse_admin` and the tenant `kasse_client_*` DBs).
+
+Decide which before researching, in this order:
+
+1. The repos the user, or the Timeline desk's prompt, names for the task.
+2. Where the code the task describes lives: search both checkouts for the module, screen, command or API it names. Legacy-only areas (the POS app, AngularJS screens, old crons, the old API) mean duell-pos; a module already migrated means duell-admin; a fix to a ported module often needs both.
+3. The checkout you are in. Tell them apart by layout: duell-admin has `backoffice/`, `shared/`, `api/`, `cron/`; duell-pos has `app/console` and `src/*Bundle/`.
+
+Say which you picked in one line, and why, when it was not named. The docs go in `timeline/{task-id}/` of the checkout you run in; never write a second copy in the other repo.
+
 ## Research
 
-Before writing `analysis.md`, search the codebase with 2-3 representative keywords from the title and description:
+Before writing `analysis.md`, search the code of the task's repo(s) with 2-3 representative keywords from the title and description.
 
-- `backoffice/src/Controller/`
-- `shared/src/`
-- `shared/src/Entity/`
-- `backoffice/assets/js/`
-- `backoffice/templates/`
-- route attributes in controllers
-- `../duell-pos/src/` when accessible
+**duell-admin:**
 
-Read the most relevant controller, entity, repository, template, JS, or legacy files found. Base analysis on actual code, not assumptions.
+- `backoffice/src/Controller/` (route attributes on the controllers)
+- `shared/src/` — services, `shared/src/Repository/`, `shared/src/Entity/{Client,Admin}/`
+- `backoffice/assets/js/`, `backoffice/templates/`
+- `api/src/`, `cron/src/Command/`, `cron/migrations/`
 
-For the **DB Change Analysis** section specifically, check the live database with the `db-access` skill before declaring a table, column, or index "new" — it owns DB credentials and the tenant→DB registry. Something already present on some tenants is a partial migration, not a fresh schema change, and that distinction changes both the plan and the estimate.
+**duell-pos:**
+
+- `src/{AdminBundle,ClientBundle,PosBundle,KasseBundle,ApiBundle}/Controller/`
+- `src/{ClientBundle,AdminBundle}/Entity/` (Doctrine annotations) and `src/*Bundle/Repository/`
+- `src/*Bundle/Resources/views/` (Twig), `src/{PosBundle,AdminBundle}/Resources/public/js/{controller,service,directive}/` (AngularJS), `src/ClientBundle/Resources/public/`
+- `src/{ClientBundle,KasseBundle}/Command/` (crons and console commands), `src/ApiBundle/`
+- `app/config/` (`routing.yml`, `config.yml`, `services.yml`) and `app/Resources/translations/messages.{en,no}.xliff`
+
+Also look at the other project when it holds a counterpart: for duell-admin work, the legacy code it ports or mirrors; for duell-pos work, whether duell-admin already has the module (and whether the same fix is needed there). Read the most relevant controller, entity, repository, template, JS, or command files found. Base analysis on actual code, not assumptions.
+
+For the **DB Change Analysis** section specifically, check the live database with the `db-access` skill before declaring a table, column, or index "new" — it owns DB credentials and the tenant→DB registry, for both repos. Something already present on some tenants is a partial migration, not a fresh schema change, and that distinction changes both the plan and the estimate. duell-admin ships schema changes as migrations in `cron/migrations/`; duell-pos has none: its schema changes are SQL from `php5.6 app/console doctrine:schema:update --dump-sql --em=client` (or `--em=admin`), applied by hand.
 
 ## Estimation
 
-Intake does not estimate. `timeline-estimate` owns every number in this repo — it classifies the work type, sizes against the closest already-migrated analog, and splits manual vs AI-assisted hours. Intake has none of that method, so a table of hours written here would be invented.
+Intake does not estimate. `timeline-estimate` owns every number — it classifies the work type, sizes against the closest analog, and splits manual vs AI-assisted hours. Intake has none of that method, so a table of hours written here would be invented.
 
-Leave `analysis.md`'s Time Analysis section as the not-estimated stub below. When the user wants a number, they run `timeline-estimate {task-id}`, which fills that section in.
+Leave `analysis.md`'s Time Analysis section as the not-estimated stub below. When the user wants a number, they run `timeline-estimate {task-id}`, which writes `timeline/{task-id}/estimate.md` and points this section at it.
 
 **Never invoke `timeline-estimate` from intake.** The dependency runs one way only: `timeline-estimate` calls intake when a task has no `analysis.md`. Calling back would loop.
 
@@ -129,6 +148,9 @@ The numbered `#` column is what makes incremental release notes possible: each r
 # Analysis - Task {task-id}: {Title}
 
 **Analyzed:** {today YYYY-MM-DD}
+**Repositories:** {duell-admin | duell-pos | duell-admin + duell-pos}
+
+_With both repositories, start every item below with the repo it is in, e.g. `duell-pos: src/ClientBundle/Controller/ReportController.php`._
 
 ---
 
@@ -144,13 +166,13 @@ The numbered `#` column is what makes incremental release notes possible: each r
 {Entities read or written. Note new fields/entities if likely.}
 
 ### Frontend - JS
-{JS entry files needing logic.}
+{duell-admin: JS entry files in backoffice/assets/js. duell-pos: AngularJS controllers, services and directives under src/*Bundle/Resources/public/js.}
 
 ### Frontend - Templates
 {Twig templates affected.}
 
 ### Routes
-{New or changed routes, with expose flag needs.}
+{New or changed routes: duell-admin route attributes (with expose flag needs); duell-pos app/config/routing.yml and the bundle's routing.}
 
 ### Translations
 {Likely translation keys.}
@@ -166,7 +188,7 @@ The numbered `#` column is what makes incremental release notes possible: each r
 {Likely columns, types, or None.}
 
 ### Migrations
-{Expected migration count/location, or None.}
+{duell-admin: expected migration count/location in cron/migrations. duell-pos: no migrations; the schema-update SQL to record and run by hand. Or None.}
 
 ### Index / Constraint Changes
 {Indexes, unique constraints, FKs, or None.}
@@ -175,7 +197,7 @@ The numbered `#` column is what makes incremental release notes possible: each r
 
 ## Time Analysis
 
-_Not estimated. Run `timeline-estimate {task-id}` to fill this in._
+_Not estimated. Run `timeline-estimate {task-id}`: it writes estimate.md next to this file._
 
 ### Risk Factors
 {Estimate risks.}
@@ -187,7 +209,8 @@ _Not estimated. Run `timeline-estimate {task-id}` to fill this in._
 
 ## Legacy Reference
 
-{Matching legacy paths, or "No direct legacy equivalent found - implement from description only."}
+{duell-admin task: the matching legacy (duell-pos) paths, or "No direct legacy equivalent found - implement from description only."
+duell-pos task: whether duell-admin already has this module, and whether the change is needed there too, or "Legacy only - no duell-admin counterpart."}
 
 ---
 
@@ -220,8 +243,8 @@ IMPACT ANALYSIS
 DB CHANGE ANALYSIS
 {summary from analysis.md}
 
-TIME ESTIMATE
-{summary from analysis.md}
+REPOSITORIES
+{duell-admin | duell-pos | both, and why}
 
 OPEN QUESTIONS
 {from task.md}
@@ -236,3 +259,5 @@ NEXT: timeline-progress {task-id}
 - Do not overwrite a task that already has `analysis.md`, or an existing `progress.md`.
 - Do not invent acceptance criteria the description does not support — mark derived ones `[inferred]`.
 - Do not declare a schema change "new" without checking the live DB via `db-access`.
+- Do not create a branch or switch branches; intake only writes `timeline/{task-id}/`.
+- In duell-pos, follow its `CLAUDE.md` / `AGENTS.md`: `php5.6` for every console command, never bare `php`.

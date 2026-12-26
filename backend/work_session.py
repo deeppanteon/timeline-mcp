@@ -1,7 +1,7 @@
 """
 The task's git workspace and the terminal launch behind the dashboard's task
-workflows (workflow.py), and a workflow step opens an interactive Claude Code
-session there in a terminal window.
+workflows (workflow.py): a workflow action opens an interactive Claude Code
+session in a terminal window, in the task's checkout.
 
 Each repo's "workspace" setting in timeline-desk.json says where a task runs:
 - "branch" (the default): the main checkout itself, switched to the task's
@@ -11,10 +11,12 @@ Each repo's "workspace" setting in timeline-desk.json says where a task runs:
   several tasks at once. Gitignored dependencies aren't there.
 Also lists and removes worktrees made in "worktree" mode.
 
-Repos come from timeline-desk.json (see timeline-desk.example.json), keyed by
-the Timeline board/list id (a planner task's `code`). A worktree's timeline/
-is a link to the main checkout's, so task docs outlive the worktree
-(link_timeline).
+Repos come from timeline-desk.json (see timeline-desk.example.json): "repos"
+keyed by the Timeline board/list id (a planner task's `code`), and
+"other_repos" for code repos without a board of their own (duell-pos: its
+tasks are on duell-admin's board). Together, by name, they are the code repos
+a workflow can work in (`code_repos`). A worktree's timeline/ is a link to the
+main checkout's, so task docs outlive the worktree (link_timeline).
 
 Safety: Claude runs with its normal permission prompts; nothing here pushes,
 and removal uses `git worktree remove` / `git branch -d` without force, so git
@@ -42,6 +44,8 @@ MCP_NAME = "timeline-desk"
 _lock = threading.Lock()
 # Where a task runs (see the module docstring); the first is the default.
 WORKSPACES = ("branch", "worktree")
+# Where a workflow chat opens: a terminal window, or the Claude Desktop app's Code tab (desktop_command).
+CHAT_APPS = ("terminal", "desktop")
 
 Launcher = Callable[[List[str], Dict[str, str]], None]
 
@@ -57,8 +61,11 @@ def config_path() -> str:
 
 def load_config(path: Optional[str] = None) -> Dict[str, Any]:
     """
-    {"repos": {code: {"id" (API project id), "name", "path", "base", "workspace", "worktrees"}}, "claude", "terminal", "me", "git_authors"}
+    {"repos": {code: {"id" (API project id), "name", "path", "base", "workspace", "worktrees"}},
+     "code_repos": {name: repo}, "claude", "terminal", "me", "git_authors"}
     with paths made absolute (relative ones resolve against the config file).
+    `code_repos` holds the board repos and the "other_repos" (a list of
+    {"name", "path", "base", "workspace", "worktrees"}), in that order.
     A missing file means no repos, so no Start buttons.
     """
     path = path or config_path()
@@ -74,31 +81,52 @@ def load_config(path: Optional[str] = None) -> Dict[str, Any]:
     def absolute(p: str) -> str:
         return os.path.normpath(os.path.join(base_dir, os.path.expanduser(p)))
 
-    repos = {}
-    for code, repo in (raw.get("repos") or {}).items():
+    def repo_entry(where: str, repo: Dict[str, Any]) -> Dict[str, Any]:
+        if not isinstance(repo, dict) or not repo.get("path"):
+            raise WorkSessionError(f"{where} in {path} needs a \"path\".")
         repo_path = absolute(repo["path"])
         workspace = repo.get("workspace") or "branch"
         if workspace not in WORKSPACES:
-            raise WorkSessionError(f"Repo {code} in {path}: \"workspace\" must be one of {', '.join(WORKSPACES)}.")
-        repos[str(code)] = {
-            "id": repo.get("id"),
+            raise WorkSessionError(f"{where} in {path}: \"workspace\" must be one of {', '.join(WORKSPACES)}.")
+        return {
             "name": repo.get("name") or os.path.basename(repo_path),
             "path": repo_path,
             "base": repo.get("base") or "master",
             "workspace": workspace,
             "worktrees": absolute(repo["worktrees"]) if repo.get("worktrees") else repo_path + "-worktrees",
         }
+
+    repos = {}
+    for code, repo in (raw.get("repos") or {}).items():
+        repos[str(code)] = {"id": repo.get("id"), **repo_entry(f"Repo {code}", repo)}
+    code_repos = {}
+    for repo in [*repos.values(), *(repo_entry(f"other_repos[{i}]", r) for i, r in enumerate(raw.get("other_repos") or []))]:
+        code_repos.setdefault(repo["name"], repo)
+    chats = raw.get("chats") or "terminal"
+    if chats not in CHAT_APPS:
+        raise WorkSessionError(f"\"chats\" in {path} must be one of {', '.join(CHAT_APPS)}.")
     return {
         "repos": repos,
+        "code_repos": code_repos,
+        # Where workflow chats open: "terminal" (default) or "desktop" (the Claude Desktop app).
+        "chats": chats,
         "claude": os.path.expanduser(raw.get("claude") or shutil.which("claude") or "claude"),
         "terminal": raw.get("terminal") or "gnome-terminal",
-        # Your name as Timeline shows it, so your own comments aren't taken for QA findings.
+        # Your name as Timeline shows it, so your own comments count as yours (Today page, Daily Log).
         "me": (raw.get("me") or "").strip() or None,
         # Git emails that count as you for release coverage; empty = each checkout's own `git config user.email`.
         "git_authors": [str(a).strip() for a in (raw.get("git_authors") or []) if str(a).strip()],
         # The Daily Log's settings (daily_log.settings): work hours, daily target, ticket numbers from your prompts.
         "daily_log": raw.get("daily_log") if isinstance(raw.get("daily_log"), dict) else {},
     }
+
+
+def code_repo(config: Dict[str, Any], name: str) -> Dict[str, Any]:
+    """A code repo by name (see load_config); ValueError when timeline-desk.json has none of that name."""
+    repo = (config.get("code_repos") or {}).get(str(name or ""))
+    if not repo:
+        raise ValueError(f"No repo called {name!r} in {CONFIG_NAME}.")
+    return repo
 
 
 def board_for_project(config: Dict[str, Any], project_id: Any) -> Optional[str]:
@@ -110,9 +138,10 @@ def board_for_project(config: Dict[str, Any], project_id: Any) -> Optional[str]:
 
 
 def public_config(config: Dict[str, Any]) -> Dict[str, Any]:
-    """What the page needs: which boards have a repo."""
+    """What the page needs: which boards have a repo, and the code repos a workflow can use."""
     return {
         "boards": {code: repo["name"] for code, repo in config["repos"].items()},
+        "code_repos": list((config.get("code_repos") or {}).keys()),
         "projects": [{"code": code, "id": repo["id"], "name": repo["name"]}
                      for code, repo in config["repos"].items() if repo.get("id")],
     }
@@ -383,25 +412,98 @@ def terminal_command(config: Dict[str, Any], path: str, title: str, claude_args:
             "bash", "-c", script, "bash", path, exit_file or "", config["claude"], *claude_args]
 
 
-def session_alive(session_id: str) -> Optional[bool]:
+def desktop_link(session_id: str) -> str:
+    """The Claude Desktop app's own link to a chat it knows: opens it, or brings it to the front when it is open."""
+    return f"claude://claude.ai/epitaxy/local_{session_id}"
+
+
+def desktop_command(config: Dict[str, Any], path: str, session_id: str, log_file: str, exit_file: str,
+                    first_turn: Sequence[str] = (), focus_only: bool = False) -> List[str]:
     """
-    Whether any process here still has the Claude session id on its command
-    line (the terminal's bash wrapper and claude itself do, for `--session-id`
-    and `--resume`). None where /proc isn't available, so callers can't tell.
+    A background job (no window) that opens a chat in the Claude Desktop app:
+    with `first_turn` it first creates the session with `claude <first_turn…>`
+    (a non-interactive turn, e.g. `-p <prompt> --session-id <id> …`), then
+    hands the session over with `claude --desktop --resume <id>`. That command
+    refuses to run without a terminal, so it runs under `script` (a
+    pseudo-terminal). Output goes to `log_file`, the exit code to `exit_file`
+    when it is done (0 = handed over). `claude --desktop --resume` refuses a
+    chat that is open anywhere, Desktop included ("… is open in another
+    terminal"), so then, and right away with `focus_only` (the desk saw Desktop
+    holding the chat), it opens Desktop's own link to the chat instead
+    (desktop_link, `xdg-open`), which brings it to the front. Arguments are
+    passed as positional parameters, never through the shell; only the claude
+    path and the session id (a UUID) reach `script`'s command line, quoted
+    with printf %q.
     """
-    if not os.path.isdir("/proc") or not session_id:
+    if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", session_id or ""):
+        raise ValueError("Not a session id.")
+    script = ('cd "$1" || { echo "No folder $1" >"$4"; echo 1 >"$5"; exit 1; }; claude="$2"; sid="$3"; log="$4"; exitf="$5"; shift 5; '
+              'mkdir -p "$(dirname "$log")"; : >"$log"; code=0; '
+              'link="claude://claude.ai/epitaxy/local_$sid"; '
+              'if [ "$FOCUS_ONLY" = 1 ]; then xdg-open "$link" >>"$log" 2>&1 </dev/null; echo "$?" >"$exitf"; exit 0; fi; '
+              'if [ "$#" -gt 0 ]; then "$claude" "$@" >>"$log" 2>&1 </dev/null; code=$?; fi; '
+              "if [ \"$code\" = 0 ]; then script -qec \"$(printf '%q ' \"$claude\" --desktop --resume \"$sid\")\" /dev/null >>\"$log\" 2>&1 </dev/null; code=$?; "
+              "if [ \"$code\" != 0 ] && grep -q 'is open in another terminal' \"$log\"; then "
+              "echo 'Already open: bringing it to the front instead.' >>\"$log\"; xdg-open \"$link\" >>\"$log\" 2>&1 </dev/null; code=$?; fi; fi; "
+              'echo "$code" >"$exitf"')
+    return ["env", f"FOCUS_ONLY={1 if focus_only else 0}", "bash", "-c", script, "bash", path, config["claude"], session_id,
+            log_file, exit_file, *first_turn]
+
+
+# The Claude Desktop app runs its own Claude Code from here (…/Claude/claude-code/<version>/claude), and keeps one
+# process per open chat with `--resume=<session id>` on its command line.
+DESKTOP_CLAUDE = os.sep + os.path.join("Claude", "claude-code") + os.sep
+
+
+def session_holders(session_ids: Sequence[str]) -> Optional[Dict[str, str]]:
+    """
+    {session id: "desktop" | "terminal"} for the ids among `session_ids` that
+    some process here still has on its command line (the terminal's bash
+    wrapper and claude itself do, for `--session-id` and `--resume`; the
+    Desktop app's Claude Code does for a chat it has open), from one pass over
+    /proc. "desktop" when the Desktop app's Claude Code holds it. None where
+    /proc isn't available, so callers can't tell.
+    """
+    wanted = [s for s in session_ids if s]
+    if not os.path.isdir("/proc"):
         return None
-    needle = session_id.encode()
+    found: Dict[str, str] = {}
+    if not wanted:
+        return found
     for pid in os.listdir("/proc"):
         if not pid.isdigit():
             continue
         try:
             with open(f"/proc/{pid}/cmdline", "rb") as fh:
-                if needle in fh.read():
-                    return True
+                line = fh.read()
         except OSError:
             continue
-    return False
+        hits = [s for s in wanted if s.encode() in line]
+        if not hits:
+            continue
+        try:
+            exe = os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            exe = ""
+        holder = "desktop" if DESKTOP_CLAUDE in exe or DESKTOP_CLAUDE.encode() in line else "terminal"
+        for s in hits:
+            if found.get(s) != "desktop":  # a Desktop process wins over the shell around it
+                found[s] = holder
+    return found
+
+
+def sessions_alive(session_ids: Sequence[str]) -> Optional[set]:
+    """The ids among `session_ids` that some process here still has on its command line (see session_holders)."""
+    holders = session_holders(session_ids)
+    return None if holders is None else set(holders)
+
+
+def session_alive(session_id: str) -> Optional[bool]:
+    """Whether any process here still has the Claude session id on its command line (see sessions_alive)."""
+    if not session_id:
+        return None
+    alive = sessions_alive([session_id])
+    return None if alive is None else session_id in alive
 
 
 def desk_python() -> str:
@@ -430,6 +532,14 @@ def launch_env(config: Dict[str, Any]) -> Dict[str, str]:
     return env
 
 
+def _prepare(repo: Dict[str, Any], issue_id: str, title: str, runner: Runner) -> Dict[str, Any]:
+    if not re.fullmatch(r"\d{1,7}", str(issue_id)):
+        raise ValueError("Issue ID must be a number.")
+    with _lock:
+        prepare = prepare_worktree if repo.get("workspace") == "worktree" else prepare_branch
+        return {**prepare(repo, str(issue_id), title, runner), "repo": repo["name"], "workspace": repo.get("workspace") or "branch"}
+
+
 def worktree_for(config: Dict[str, Any], code: str, issue_id: str, title: str,
                  runner: Runner = _subprocess_runner) -> Dict[str, Any]:
     """
@@ -437,11 +547,13 @@ def worktree_for(config: Dict[str, Any], code: str, issue_id: str, title: str,
     on its branch (prepare_branch) or its own worktree (prepare_worktree), per
     the repo's "workspace". The result's `workspace` says which.
     """
-    if not re.fullmatch(r"\d{1,7}", str(issue_id)):
-        raise ValueError("Issue ID must be a number.")
     repo = config["repos"].get(str(code))
     if not repo:
         raise ValueError(f"Board {code} has no repo. Add it to {CONFIG_NAME}.")
-    with _lock:
-        prepare = prepare_worktree if repo.get("workspace") == "worktree" else prepare_branch
-        return {**prepare(repo, str(issue_id), title, runner), "repo": repo["name"], "workspace": repo.get("workspace") or "branch"}
+    return _prepare(repo, issue_id, title, runner)
+
+
+def workspace_for(config: Dict[str, Any], name: str, issue_id: str, title: str,
+                  runner: Runner = _subprocess_runner) -> Dict[str, Any]:
+    """worktree_for for a code repo named `name` (a board repo or one of "other_repos")."""
+    return _prepare(code_repo(config, name), issue_id, title, runner)

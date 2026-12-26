@@ -665,7 +665,7 @@ def create_app(
         return _respond(unignore)
 
     def guard_candidates() -> List[str]:
-        """The user's own tickets, whose stage should match their PRs: planner, watchlist (watched), active workflows,
+        """The user's own tickets, whose stage should match their PRs: planner, watchlist (watched), open workflows,
         and the cards on the Jira board (its PR created flag and the Releases page's QA line ask about their PRs)."""
         ids: List[str] = []
         try:
@@ -676,7 +676,7 @@ def create_app(
         except Exception:  # no planner (auth, network): the watchlist and workflows still count
             pass
         ids += [str(w["issue_number"]) for w in task_events.list_watchlist(base_dir, active_only=True)]
-        ids += [str(w["issue"]) for w in workflow.list_workflows(base_dir, None) if w["state"] == "active"]
+        ids += workflow.open_issues(base_dir)
         try:
             ids += [str(c["issue_number"]) for c in jira_board.board(base_dir)["cards"]]
         except Exception:  # an unreadable board must not stop the guard
@@ -812,12 +812,8 @@ def create_app(
             "database": panteon_client.planner_db_path(base_dir),
             "last_planner_check": panteon_client.last_planner_check(resolved_user(), base_dir),
             "now": time.strftime("%Y-%m-%dT%H:%M:%S"),
-            "workflow_steps": [{k: step.get(k) for k in ("key", "title", "optional", "repeat", "extra", "run", "about",
-                                                         "skills", "reads", "writes", "wont", "approve")}
-                               for step in [*workflow.FLOW, *workflow.SIDE.values()]],
-            "workflow_buttons": [{"key": key, "label": label, "help": text, "needs_note": key in workflow.NEEDS_NOTE}
-                                 for key, (label, text) in workflow.ACTION_TEXT.items()],
-            "run_statuses": [{"key": key, "label": label} for key, label in workflow.RUN_LABELS.items()],
+            "workflow_buttons": [{"key": key, "label": label, "help": text} for key, (label, text) in workflow.ACTION_TEXT.items()],
+            "workflow_statuses": [{"key": key, "label": label} for key, label in workflow.STATUS_TEXT.items()],
         })
 
     def api_work_config(request: Request):
@@ -832,146 +828,72 @@ def create_app(
         return row
 
     def api_workflows(request: Request):
-        return _respond(lambda: {"workflows": workflow.list_workflows(base_dir, work_config().get("me"))})
+        return _respond(lambda: {"workflows": workflow.list_workflows(base_dir, work_config(), home=claude_home, **git_kwargs)})
+
+    def task_basics(issue: str, code: Optional[str]) -> Dict[str, Any]:
+        """The task's title and board for a task without a workflow: one taskbyissue call (the board from its
+        project id, matched against the repo ids in timeline-desk.json, when the page didn't know it)."""
+        row = stages_of(issue)
+        return {"title": row.get("title") or "",
+                "code": code or work_session.board_for_project(work_config(), row.get("project_id"))}
 
     def view_of(issue: str, code: Optional[str] = None) -> Dict[str, Any]:
         config = work_config()
-        current = workflow.workflow_view(issue, config, base_dir, code=code)
-        if current["workflow"]:
+        current = workflow.workflow_view(issue, config, base_dir, code=code, home=claude_home, **git_kwargs)
+        if current["workflow"] and current["title"]:  # no Timeline call: the page re-reads this while a chat is open
             return current
-        # No workflow yet: one taskbyissue call gives Timeline's stages (they pick the
-        # suggested first step) and, when the page didn't know it, the task's board
-        # (its project id, matched against the repo ids in timeline-desk.json).
         try:
-            row = stages_of(issue)
+            basics = task_basics(issue, current["code"])
         except (LookupError, PermissionError, requests.RequestException) as exc:
-            return workflow.workflow_view(issue, config, base_dir, code=code, timeline_error=str(exc))
-        board = code or work_session.board_for_project(config, row.get("project_id"))
-        if not board:
-            pid = row.get("project_id")
-            if pid:
-                current["start_note"] = (f"No single repo in timeline-desk.json has Timeline project id {pid}, so the desk "
-                                         f"can't tell this task's board. Give its repo \"id\": {pid}, or open the task "
-                                         "from your planner or task list.")
-            return current
-        return workflow.workflow_view(issue, config, base_dir, code=board, stages=row.get("stages"))
+            return {**current, "timeline_error": str(exc)}
+        if basics["code"] == current["code"]:
+            return {**current, "title": current["title"] or basics["title"]}
+        return workflow.workflow_view(issue, config, base_dir, code=basics["code"], title=basics["title"],
+                                      home=claude_home, **git_kwargs)
 
     def api_workflow(request: Request):
         return _respond(lambda: view_of(request.path_params["issue"], request.query_params.get("code") or None))
 
-    async def api_workflow_start(request: Request):
+    async def api_workflow_action(request: Request):
         denied = guarded(request)
         if denied:
             return denied
         body = await json_body(request)
         issue = request.path_params["issue"]
 
-        def start():
-            row = stages_of(workflow._issue(issue))
-            result = workflow.start_workflow(issue, body.get("code"), str(body.get("step") or ""), row.get("title") or "",
-                                             work_config(), base_dir, **git_kwargs)
-            # Copy the task's Timeline history now (the heartbeat keeps it current), and
-            # count it as seen: only what happens from here on is news.
-            note = result.get("note")
-            try:
-                task_events.sync_watchlist(headers(), base_dir, [issue])
-            except Exception as exc:  # the workflow exists either way
-                note = f"{note + ' ' if note else ''}Couldn't read the task's Timeline history yet: {exc}"
-            workflow.reset_baseline(issue, base_dir)
-            return {**view_of(issue), "note": note}
-        return await run_in_threadpool(_respond, start)
+        def act():
+            kind = str(body.get("kind") or "")
+            code = body.get("code") or None
+            title = ""
+            if kind in ("init", "estimate", "reestimate", "work", "work_new"):
+                # The title names a new branch; a workflow made earlier has it already.
+                current = workflow.workflow_view(issue, work_config(), base_dir, code=code, home=claude_home, **git_kwargs)
+                title, code = current["title"], current["code"]
+                if not title:
+                    basics = task_basics(workflow._issue(issue), code)
+                    title, code = basics["title"], basics["code"]
+            result = workflow.run_action(issue, kind, work_config(), base_dir, repos=body.get("repos") or None, code=code,
+                                         title=title, home=claude_home, brief=lambda: task_brief(workflow._issue(issue)),
+                                         **start_kwargs)
+            return {**view_of(issue, code), "done": result}
+        return await run_in_threadpool(_respond, act)
 
-    async def api_workflow_run(request: Request):
-        denied = guarded(request)
-        if denied:
-            return denied
-        body = await json_body(request)
-        issue = request.path_params["issue"]
-
-        def run():
-            stages = stages_of(workflow._issue(issue)).get("stages")
-            result = workflow.run_step(issue, work_config(), base_dir, stages, side=body.get("side") or None,
-                                       finding_id=body.get("finding_id"), **start_kwargs)
-            return {**view_of(issue), "note": result.get("note"), "started": result}
-        return await run_in_threadpool(_respond, run)
-
-    async def api_workflow_resume(request: Request):
-        denied = guarded(request)
-        if denied:
-            return denied
-        body = await json_body(request)
-        issue = request.path_params["issue"]
-
-        def resume():
-            launch = {"launcher": work_launcher} if work_launcher else {}
-            workflow.resume_run(issue, body.get("run_id"), work_config(), base_dir, **launch)
-            return view_of(issue)
-        return await run_in_threadpool(_respond, resume)
-
-    async def api_workflow_decide(request: Request):
-        denied = guarded(request)
-        if denied:
-            return denied
-        body = await json_body(request)
-        issue = request.path_params["issue"]
-
-        def decide():
-            workflow.decide(issue, str(body.get("kind") or ""), base_dir, work_config(),
-                            run_id=body.get("run_id"), note=str(body.get("note") or ""))
-            return view_of(issue)
-        return await run_in_threadpool(_respond, decide)
-
-    async def api_workflow_reset(request: Request):
-        denied = guarded(request)
-        if denied:
-            return denied
-        body = await json_body(request)
-        issue = request.path_params["issue"]
-
-        def reset():
-            removed = workflow.reset_workflow(issue, body.get("confirm"), base_dir, work_config())
-            return {**view_of(issue, body.get("code") or None), "removed": removed}
-        return await run_in_threadpool(_respond, reset)
-
-    async def api_finding_add(request: Request):
-        denied = guarded(request)
-        if denied:
-            return denied
-        body = await json_body(request)
-        issue = request.path_params["issue"]
-
-        def add():
-            workflow.add_finding(issue, str(body.get("label") or ""), base_dir, work_config(), event_id=body.get("event_id"))
-            return view_of(issue)
-        return await run_in_threadpool(_respond, add)
-
-    async def api_finding_classify(request: Request):
-        denied = guarded(request)
-        if denied:
-            return denied
-        body = await json_body(request)
-        issue = request.path_params["issue"]
-
-        def classify():
-            workflow.classify_finding(issue, request.path_params["finding"], str(body.get("status") or ""), base_dir,
-                                      work_config(), note=str(body.get("note") or ""))
-            return view_of(issue)
-        return await run_in_threadpool(_respond, classify)
+    def task_brief(issue: str) -> Optional[Dict[str, Any]]:
+        """The header a new Claude Desktop chat shows first (one taskbyissue call); None when Timeline can't be read."""
+        try:
+            raw = panteon_client.get_task_by_issue(issue, headers())
+            meta = panteon_client.extract_task_meta(raw)
+            return {"task_id": panteon_client.extract_task_id_from_data(raw), "title": meta.get("title") or "",
+                    "description": release_check.plain_text(meta.get("description") or ""),
+                    "status": meta.get("status") or "", "creator": meta.get("creator") or ""}
+        except Exception:  # the chat still opens, with a shorter header
+            return None
 
     def api_workflow_doc(request: Request):
         def read():
-            issue = workflow._issue(request.path_params["issue"])
-            code = request.query_params.get("code") or None
-            current = workflow.workflow_view(issue, work_config(), base_dir, code=code)
-            repo = work_config()["repos"].get(str(current["workflow"]["code"] if current["workflow"] else code))
-            if not repo:
-                raise LookupError("No repo for this task's board.")
-            return workflow.read_doc(repo, issue, request.path_params["name"])
+            repo = work_session.code_repo(work_config(), request.query_params.get("repo") or "")
+            return workflow.read_doc(repo, request.path_params["issue"], request.path_params["name"])
         return _respond(read)
-
-    def api_workflow_transcript(request: Request):
-        return _respond(lambda: workflow.read_transcript(request.path_params["issue"], int(request.path_params["run_id"]),
-                                                          base_dir, claude_home))
 
     async def api_watch(request: Request):
         denied = guarded(request)
@@ -1255,15 +1177,8 @@ def create_app(
         Route("/api/work/config", api_work_config),
         Route("/api/workflows", api_workflows),
         Route("/api/workflow/{issue}", api_workflow),
-        Route("/api/workflow/{issue}/start", api_workflow_start, methods=["POST"]),
-        Route("/api/workflow/{issue}/run", api_workflow_run, methods=["POST"]),
-        Route("/api/workflow/{issue}/resume", api_workflow_resume, methods=["POST"]),
-        Route("/api/workflow/{issue}/decide", api_workflow_decide, methods=["POST"]),
-        Route("/api/workflow/{issue}/reset", api_workflow_reset, methods=["POST"]),
-        Route("/api/workflow/{issue}/findings", api_finding_add, methods=["POST"]),
-        Route("/api/workflow/{issue}/findings/{finding:int}", api_finding_classify, methods=["POST"]),
+        Route("/api/workflow/{issue}/action", api_workflow_action, methods=["POST"]),
         Route("/api/workflow/{issue}/doc/{name}", api_workflow_doc),
-        Route("/api/workflow/{issue}/runs/{run_id:int}/transcript", api_workflow_transcript),
         Mount("/static", _FreshStaticFiles(directory=WEB_DIR), name="static"),
     ]
     middleware = [

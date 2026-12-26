@@ -6842,6 +6842,7 @@ const SOURCE_ICONS = {
 const PAGE_SOURCES = {
   today: ["live", "cache", "db", "git"], daylog: ["live", "db", "git"], planner: ["live", "cache", "db", "git"], workflows: ["live", "cache", "db", "git"], changes: ["db"],
   coverage: ["db", "git"], releases: ["live", "db", "git"], task: ["live", "db", "git"], jira: ["live", "db"],
+  attention: ["live", "cache", "db"],
 };
 
 function sourceIcons(kinds) {
@@ -6862,6 +6863,7 @@ const HELP_SOURCE_NAME = { live: "Live from Timeline", cache: "Short-lived copy 
 
 const HELP_TOPIC_ICON = {
   today: "M12 2l2.4 7.2H22l-6 4.4 2.3 7.2L12 16.4 5.7 20.8 8 13.6 2 9.2h7.6z",
+  attention: "M6 8a6 6 0 0 1 12 0c0 7 3 8 3 8H3s3-1 3-8M10 20a2 2 0 0 0 4 0",
   daylog: "M8 2v4M16 2v4M3 10h18M5 4h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM12 14v3l2 1",
   planner: "M3 4h18v4H3zM3 12h8v8H3zM15 12h6v8h-6z",
   workflows: "M6 3v12M18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM18 9a9 9 0 0 1-9 9",
@@ -6895,7 +6897,8 @@ async function showHelp(arg) {
     .replace("{roadmap}", about ? String(about.roadmap_cache_minutes) : "10")
     .replace("{status_reuse}", about ? String(about.status_reuse_minutes) : "10")
     .replace("{daylog_off}", sched ? String(sched.daylog_off_hours_minutes) : "180").replace("{daylog}", sched ? String(sched.daylog_minutes) : "60")
-    .replace("{coverage_off}", sched ? String(sched.coverage_off_hours_minutes) : "180").replace("{coverage}", sched ? String(sched.coverage_minutes) : "60");
+    .replace("{coverage_off}", sched ? String(sched.coverage_off_hours_minutes) : "180").replace("{coverage}", sched ? String(sched.coverage_minutes) : "60")
+    .replace("{att_sub}", sched ? String(sched.attention_subscribed_minutes) : "15").replace("{att_remind}", sched ? String(sched.attention_remind_minutes) : "30");
   const icon = (k) => h("span", { class: `src ${k}` }, svgIcon(SOURCE_ICONS[k].path, 16));
   const list = (items) => items && items.length ? h("ul", { class: "help-list" }, items.map((t) => h("li", {}, fill(t)))) : null;
   const block = (id, title, ...children) => h("section", { class: "help-page", id: `help-${id}` }, h("h3", {}, title), ...children);
@@ -7015,6 +7018,7 @@ async function route(force) {
     else if (name === "help") await showHelp(arg);
     else if (name === "task") await showTask(arg ? decodeURIComponent(arg) : "", force);
     else if (name === "planner") await showPlanner(force);
+    else if (name === "attention") await showAttention(arg);
     else await showToday(force);
   } catch (error) {
     if (page === pageEl) showError(error);

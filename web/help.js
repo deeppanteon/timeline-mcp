@@ -54,6 +54,28 @@ const HELP = {
         "→ In Progress, Jira → On QA and the Jira pencil change your local Jira board and queue the move for the Jira bot, as on the Jira tab.",
         "A Done card, or a Live ticket with nothing left to check, stays off the page.",
       ] },
+    { key: "attention", title: "Attention", sources: ["live", "cache", "db"],
+      purpose: "What needs you, as events in time order, and what the desk will check next. It only reads from Timeline: it never posts, changes a status or touches a repository. It is off until TIMELINE_ATTENTION=1 is in the .env file (then restart the desk).",
+      from: [
+        ["Status, comment, deadline and field events", "db", "The watched tasks' Timeline events that the background heartbeat already copies (task_events). QA sent back, QA approved, blocked, reopened, a reply to you or a mention of your name become events; your own changes are shown as context and never alert."],
+        ["New tickets for you", "live", "Your subscribed lists (every tab and Support of each project in timeline-desk.json), read every {att_sub} minutes. A ticket new in them becomes an event and is put on the watchlist, so its comments are followed from then on."],
+        ["Planner changes", "db", "The planner snapshots: added to your planner, moved into Now, left, deadline changed."],
+        ["Fix not on QA, need to create PR, release dates", "cache", "The Coverage report and the PR check kept in the desk's memory. A flag becomes an event and resolves itself when the next report no longer shows it."],
+        ["Agent runs", "db", "Every check that found something, and every brief the agent wrote, with its steps, input and output. Stored in database/attention.db."],
+      ],
+      use: [
+        "What happened: the timeline on the left, newest first; click a point and everything about it opens on the right: its stages (detected, classified, investigated, waiting for you, resolved), what changed, the next step as a button that opens the right desk page, the related task, code and PRs, the other events of the same ticket in order, and the agent's trace.",
+        "Needs you lists the open actions (Fix the QA finding, Create PR, Answer the mention …); a click jumps to the first one. Mark done, Snooze or Reopen change only this page.",
+        "What's next: the future timeline of the desk's heartbeat and full check, the subscribed-ticket check, Coverage, the PR check, reminders, snoozes, deadlines, release dates and the token expiry warning.",
+        "Run: every check on its own, one click each (Timeline events, Planner changes, Subscribed tickets, Coverage and PR check flags, Reminders, Test pop-up, Agent test, and the Desk's planner check, Coverage rebuild and PR check). Each run is recorded with its steps, input and output and also shows on What happened. The Agent test is one agy call with a sample event and no tools; it works even while briefs are off.",
+        "Stop all (the kill switch) stops every check, pop-up and agent call at once, also a running one; Resume starts them again. The switch is the file database/attention.stop, so it also works by hand.",
+      ],
+      refresh: "The page re-reads itself every 30 seconds while open. The attention check runs every minute in the active hours (every 5 outside them) and right after each heartbeat; critical events pop up again every {att_remind} minutes until done or snoozed. Check now runs one check at once.",
+      how: "Rules turn each change into an event with a topic and a level; repeats of the same flag fold into one event with a count. Pop-ups use notify-send (ATTENTION_NOTIFY=off turns them off; nothing pops up outside the active hours). With ATTENTION_AGENT=agy the Antigravity CLI writes a short brief for important events: no tools, only the text this page passes, a 180 s limit, and after 3 failures in a row it pauses for 30 minutes.",
+      know: [
+        "Comments on tasks that are not watched are not seen yet; new tickets for you are watched automatically.",
+        "Status changes arrive with the heartbeat (every few minutes), not instantly.",
+      ] },
     { key: "daylog", title: "Daily Log", sources: ["live", "db", "git"],
       purpose: "A rough sketch of each day, in order, and the 8 hours you put in Timeline. The traces your work leaves (Claude sessions, commits, your Timeline comments and status changes, Jira moves, workflow runs, pull requests) show which tickets you worked on and roughly when. You correct that into your Actual work, hand the day's hours out over its tickets in the Plan, and copy the Plan into Timeline's timesheet. It is a sketch, not a stopwatch: the rest of the day (managing tickets, release notes, calls, learning) is spread over tickets by you.",
       from: [

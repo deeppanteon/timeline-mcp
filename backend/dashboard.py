@@ -34,6 +34,7 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 # Importing panteon_client loads the .env next to it (see panteon_client.py).
+import attention
 import daily_log
 import jira_board
 import panteon_client
@@ -79,7 +80,9 @@ SCHEDULE = {"heartbeat_minutes": DEFAULT_HEARTBEAT_MINUTES, "full_minutes": DEFA
             "stage_minutes": STAGE_REFRESH_MINUTES, "off_hours_minutes": OFF_HOURS_MINUTES,
             "active_hours": DEFAULT_ACTIVE_HOURS, "jitter_percent": int(JITTER * 100),
             "coverage_minutes": COVERAGE_MINUTES, "coverage_off_hours_minutes": COVERAGE_OFF_HOURS_MINUTES,
-            "daylog_minutes": daily_log.SYNC_MINUTES, "daylog_off_hours_minutes": daily_log.SYNC_OFF_HOURS_MINUTES}
+            "daylog_minutes": daily_log.SYNC_MINUTES, "daylog_off_hours_minutes": daily_log.SYNC_OFF_HOURS_MINUTES,
+            "attention_seconds": attention.CYCLE_SECONDS, "attention_off_hours_seconds": attention.OFF_HOURS_CYCLE_SECONDS,
+            "attention_subscribed_minutes": attention.SUBSCRIBED_MINUTES, "attention_remind_minutes": attention.REMIND_MINUTES}
 
 
 PLANNER_CACHE_SECONDS = 300
@@ -438,6 +441,7 @@ def create_app(
     pr_task_lookup: Optional[Callable[[str], Dict[str, Any]]] = None,
     daylog_sync: Callable[..., Any] = daily_log.sync,
     daylog_power: Optional[Callable[[Optional[str]], Any]] = None,
+    attention_engine: Optional[attention.Attention] = None,
 ) -> Starlette:
     """
     Builds the app. `user_id` and `base_dir` work as in fetch_my_day;
@@ -453,7 +457,8 @@ def create_app(
     (default: `fetch_task_data`). `releases_builder` / `releases_cache`
     build and keep the Releases page's report (release_notes.py). `daylog_sync` is the Daily Log's sync
     (daily_log.sync); its git and gh calls use `pr_runner` too. `daylog_power(base_dir)` reads the laptop's times
-    again before the page is built (default: daily_log.refresh_power, the system journal).
+    again before the page is built (default: daily_log.refresh_power, the system journal). `attention_engine` is the
+    Attention tab's engine (attention.py); it gets read access to the Coverage and PR check reports kept here.
     """
     git_kwargs = {"runner": work_runner} if work_runner else {}
     pr_kwargs = {"runner": pr_runner} if pr_runner else {}
@@ -463,6 +468,9 @@ def create_app(
     coverage = coverage_cache or CoverageCache()
     releases = releases_cache or ReportCache()
     roadmap = RoadmapCache()  # the Today page's copy of Timeline's Roadmap
+    watcher = attention_engine or attention.Attention(base_dir=base_dir, user_id=user_id, schedule=SCHEDULE)
+    watcher.coverage = lambda: (coverage.report, coverage.finished_at)
+    watcher.guard = lambda: release["report"]
     image_dir = Path(panteon_client.planner_db_path(base_dir)).parent / "images"
 
     def headers():
@@ -1179,6 +1187,7 @@ def create_app(
         Route("/api/workflow/{issue}", api_workflow),
         Route("/api/workflow/{issue}/action", api_workflow_action, methods=["POST"]),
         Route("/api/workflow/{issue}/doc/{name}", api_workflow_doc),
+        *watcher.routes(guarded, _respond),
         Mount("/static", _FreshStaticFiles(directory=WEB_DIR), name="static"),
     ]
     middleware = [
@@ -1431,6 +1440,24 @@ def main(argv=None) -> int:
 
     SCHEDULE.update(heartbeat_minutes=max(args.heartbeat, 1), full_minutes=max(args.interval, args.heartbeat, 1),
                     active_hours=args.active_hours)
+    watcher = attention.Attention(base_dir=args.base_dir, user_id=args.user_id, schedule=SCHEDULE,
+                                  active_hours=parse_active_hours(args.active_hours))
+
+    def take_and_note(full: bool, stages: bool) -> Dict[str, bool]:
+        """take_snapshot, with each heartbeat recorded for the Attention tab's Health and What's next."""
+        try:
+            done = take_snapshot(full, stages)
+        except Exception as exc:
+            if attention.enabled():
+                watcher.note("desk_poll", False, f"{exc.__class__.__name__}: {exc}")
+            raise
+        if attention.enabled():
+            watcher.note("desk_poll", True, "full check" if done.get("full") else "heartbeat")
+            if done.get("full"):
+                watcher.note("desk_full", True, "with stages" if done.get("stages") else "")
+            watcher.wake.set()  # new rows may be waiting: let the attention check run now
+        return done
+
     stop = threading.Event()
     wake = threading.Event()
     if not args.no_socket and timeline_socket.socket_enabled():
@@ -1438,7 +1465,7 @@ def main(argv=None) -> int:
             "events": timeline_socket.parse_event_filter(os.getenv("TIMELINE_SOCKET_EVENTS")),
             "log_payloads": os.getenv("TIMELINE_SOCKET_LOG_PAYLOADS") == "1",
         }).start()
-    threading.Thread(target=run_snapshot_scheduler, args=(take_snapshot, stop), daemon=True, kwargs={
+    threading.Thread(target=run_snapshot_scheduler, args=(take_and_note, stop), daemon=True, kwargs={
         "wake": wake,
         "heartbeat_seconds": max(args.heartbeat, 1) * 60,
         "full_seconds": max(args.interval, args.heartbeat, 1) * 60,
@@ -1458,12 +1485,17 @@ def main(argv=None) -> int:
         lambda: daily_log.sync(panteon_client.build_api_headers(), work_session.load_config(), args.base_dir,
                                args.repo_dir, args.pos_dir),
         stop, parse_active_hours(args.active_hours))).start()
+    if attention.enabled():
+        threading.Thread(target=attention.run_scheduler, daemon=True,
+                         args=(watcher, stop, parse_active_hours(args.active_hours))).start()
     try:
         uvicorn.run(create_app(args.user_id, args.base_dir, args.repo_dir, planner_cache=planner_cache, pos_dir=args.pos_dir,
-                               coverage_cache=coverage_cache), host="127.0.0.1", port=args.port, log_level="warning")
+                               coverage_cache=coverage_cache, attention_engine=watcher),
+                    host="127.0.0.1", port=args.port, log_level="warning")
     finally:
         stop.set()
         wake.set()
+        watcher.wake.set()
     return 0
 
 
